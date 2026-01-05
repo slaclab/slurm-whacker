@@ -1,0 +1,14 @@
+# Slurm Whacker Dependencies
+# Python 3.6.8+ compatible
+
+# CLI framework
+# click 8.0.x is the last series to support Python 3.6
+click>=8.0.4,<8.1.0
+
+# Logging
+# loguru 0.7.x supports Python 3.6
+loguru>=0.7.0
+
+# Slurm hostlist parsing (for performance optimization)
+# Parses Slurm nodelist syntax in pure Python without subprocess calls
+python-hostlist>=1.21
