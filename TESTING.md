@@ -383,9 +383,167 @@ echo "All regression tests passed!"
 | Integration | Full workflow | Combined commands | ✓ |
 
 
+## Testing New Algorithm (Targets All Pending Jobs)
+
+### Verify Algorithm Behavior Change
+
+After the algorithm update to target ALL pending jobs instead of just the largest one:
+
+```bash
+# Run in dry-run mode to see the new behavior
+./venv/bin/python kill_preemptable_jobs.py --dry-run --verbose
+```
+
+**Expected Output Changes:**
+
+#### Old Behavior (Before Update)
+```
+Pending jobs analysis (409 jobs total):
+  Largest single job needs: 1 CPUs, 8.0GB memory, 0 GPUs
+  Total if all ran: 409 CPUs, 2923.0GB memory, 0 GPUs
+  (Note: Jobs run independently, not all on one node)
+
+Minimum jobs to terminate: 1 of total candidates
+```
+
+#### New Behavior (After Update)
+```
+Pending jobs analysis (409 jobs total):
+  Largest single job needs: 1 CPUs, 8.0GB memory, 0 GPUs
+  Target to free for all jobs: 409 CPUs, 2923.0GB memory, 0 GPUs
+  (Note: Algorithm targets freeing resources for ALL pending jobs)
+  Estimated nodes needed: 51 (≈8 jobs/node)
+  Target memory per node: 57.3GB
+
+Minimum jobs to terminate: 35 of total candidates
+```
+
+### Test Cases for New Algorithm
+
+#### Test Case 1: Many Small Jobs
+```
+Scenario: 100 pending jobs, each needs 1 CPU, 4GB memory
+Expected: Algorithm targets 100 CPUs, 400GB total
+Verify: min_jobs_needed reflects total requirements, not single job
+```
+
+#### Test Case 2: Few Large Jobs
+```
+Scenario: 5 pending jobs, each needs 32 CPUs, 128GB memory
+Expected: Algorithm targets 160 CPUs, 640GB total
+Verify: Memory distribution across multiple nodes calculated correctly
+```
+
+#### Test Case 3: Mixed Resource Requirements
+```
+Scenario: 50 pending jobs with varying CPU/memory needs
+Expected: Algorithm sums total resources correctly
+Verify: Freed resources >= sum of all pending jobs' requirements
+```
+
+### Validation Checklist for Algorithm Update
+
+Run through this checklist after the update:
+
+- [ ] `total_cpus_needed` shows sum of ALL pending jobs (not max single job)
+- [ ] `total_mem_needed` shows sum of ALL pending jobs (not max single job)
+- [ ] `total_gpus_needed` shows sum of ALL pending jobs (not max single job)
+- [ ] Output shows "Target to free for all jobs" (not "Largest single job")
+- [ ] Node estimation appears in output (e.g., "Estimated nodes needed: 51")
+- [ ] `min_jobs_needed` is higher than before (more aggressive termination)
+- [ ] Freed resources >= total requirements (verify in output)
+- [ ] CPU availability inference uses total free memory across all nodes
+- [ ] Memory per node calculation accounts for job distribution
+
+### Performance Comparison Test
+
+Compare behavior before and after the algorithm update:
+
+```bash
+# Record output before update
+./venv/bin/python kill_preemptable_jobs.py --dry-run > before.txt 2>&1
+
+# Apply update
+git pull  # or apply changes
+
+# Record output after update
+./venv/bin/python kill_preemptable_jobs.py --dry-run > after.txt 2>&1
+
+# Compare
+diff before.txt after.txt
+```
+
+**Key Differences to Look For:**
+- Line with "Largest single job" vs "Target to free for all jobs"
+- "Minimum jobs to terminate" number (should be higher)
+- Resource calculations (should target totals)
+
+### Regression Test: Ensure No Breaking Changes
+
+```bash
+# Verify script still runs without errors
+./venv/bin/python kill_preemptable_jobs.py --dry-run
+echo "Exit code: $?"  # Should be 0
+
+# Verify CLI flags still work
+./venv/bin/python kill_preemptable_jobs.py --help | grep -q "dry-run"
+echo "Help flag works: $?"  # Should be 0
+
+# Verify output format unchanged
+./venv/bin/python kill_preemptable_jobs.py --dry-run 2>&1 | grep -q "RESOURCE ANALYSIS & TERMINATION PLAN"
+echo "Output format preserved: $?"  # Should be 0
+```
+
+### Real-World Validation
+
+After deploying the updated algorithm:
+
+1. **Monitor First Run:**
+   ```bash
+   ./venv/bin/python kill_preemptable_jobs.py --dry-run --verbose 2>&1 | tee first_run.log
+   ```
+
+2. **Check Key Metrics:**
+   - Total pending jobs count
+   - Total resources targeted (CPUs, memory, GPUs)
+   - Number of jobs to be terminated
+   - Resources that would be freed
+
+3. **Verify Effectiveness:**
+   - After actual run (without --dry-run), check if pending jobs start
+   - Monitor: `squeue --states=PENDING | grep AssocGrpNodeLimit`
+   - Verify pending count decreases significantly
+
+4. **Compare Impact:**
+   - Old: 1-5 jobs killed per run
+   - New: 30-70+ jobs killed per run (typical)
+   - Old: 1 pending job starts
+   - New: All pending jobs can potentially start
+
+### Troubleshooting New Algorithm
+
+If the algorithm seems too aggressive or not working as expected:
+
+```bash
+# Check calculation details
+./venv/bin/python kill_preemptable_jobs.py --dry-run --verbose 2>&1 | grep -A 10 "Pending jobs analysis"
+
+# Verify total vs max calculations
+./venv/bin/python kill_preemptable_jobs.py --dry-run --verbose 2>&1 | grep -E "Largest|Target to free"
+
+# Check node estimation
+./venv/bin/python kill_preemptable_jobs.py --dry-run --verbose 2>&1 | grep "Estimated nodes"
+
+# Review CPU inference
+./venv/bin/python kill_preemptable_jobs.py --dry-run --verbose 2>&1 | grep "CPU availability"
+```
+
 ## Notes
 
 - Always test with `--dry-run` first
 - Use `--verbose` for debugging
 - Check logs for unexpected behavior
 - Test on a non-production system first if possible
+- After algorithm update: expect more jobs to be killed, but better queue clearing
+- Verify preemptable jobs can handle more frequent terminations
+- Monitor that pending jobs actually start after resources are freed

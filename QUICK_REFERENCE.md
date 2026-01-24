@@ -62,28 +62,45 @@ python kill_preemptable_jobs.py --dry-run --match-full-account
 
 ```bash
 # Facility matching (default - broader)
-make dry-run
+make dry-run              # Summaries only
+make dry-run-v            # Summaries + tables
+make dry-run-vv           # Summaries + tables + debug
 
 # Full account matching (narrower)
 make dry-run-full-account
-
-# Add verbose for debugging
-make dry-run-verbose
-make dry-run-full-account-verbose
 ```
 
 ### Execution (Will Kill Jobs!)
 
 ```bash
 # Facility matching (default - recommended)
-make run
+make run                  # Summaries only
+make run-v                # Summaries + tables
+make run-vv               # Summaries + tables + debug
 
 # Full account matching (narrower scope)
 make run-full-account
+```
 
-# Add verbose for detailed logs
-make run-verbose
-make run-full-account-verbose
+---
+
+## Verbosity Levels
+
+Control how much output you see:
+
+- **No flag** (default): Summaries only (~47 lines) - Recommended for regular use
+- **`-v`**: Summaries + tables (~67 lines) - See resource breakdowns
+- **`-vv`**: Everything including debug (~154+ lines) - Troubleshooting
+
+```bash
+# Minimal output (default)
+make dry-run
+
+# Show tables with resource details
+make dry-run-v
+
+# Full debug output
+make dry-run-vv
 ```
 
 ---
@@ -165,8 +182,8 @@ make run-full-account      # Execute
 - Default facility matching is usually more effective
 
 **Q: Want to see what's happening**
-- Add `--verbose` or use `-verbose` targets
-- Example: `make dry-run-verbose`
+- Use `-v` for tables or `-vv` for full debug
+- Example: `make dry-run-v` or `make dry-run-vv`
 
 **Q: Which mode should I use?**
 - Default (facility matching) is recommended for most cases

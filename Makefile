@@ -41,20 +41,30 @@ dry-run: install
 	@echo "Running in dry-run mode (facility matching - default)..."
 	$(VENV_PYTHON) $(SCRIPT) --dry-run
 
-# Run the script in verbose dry-run mode (default: facility matching)
-dry-run-verbose: install
-	@echo "Running in verbose dry-run mode (facility matching - default)..."
-	$(VENV_PYTHON) $(SCRIPT) --dry-run --verbose
+# Run the script in dry-run mode with tables (default: facility matching)
+dry-run-v: install
+	@echo "Running in dry-run mode with tables (facility matching - default)..."
+	$(VENV_PYTHON) $(SCRIPT) --dry-run -v
+
+# Run the script in dry-run mode with full debug (default: facility matching)
+dry-run-vv: install
+	@echo "Running in dry-run mode with full debug (facility matching - default)..."
+	$(VENV_PYTHON) $(SCRIPT) --dry-run -vv
 
 # Run the script (actually kill jobs - default: facility matching)
 run: install
 	@echo "Running script with facility matching (will kill jobs)..."
 	$(VENV_PYTHON) $(SCRIPT)
 
-# Run with verbose logging (default: facility matching)
-run-verbose: install
-	@echo "Running script with facility matching and verbose logging..."
-	$(VENV_PYTHON) $(SCRIPT) --verbose
+# Run with tables (default: facility matching)
+run-v: install
+	@echo "Running script with facility matching and tables..."
+	$(VENV_PYTHON) $(SCRIPT) -v
+
+# Run with full debug logging (default: facility matching)
+run-vv: install
+	@echo "Running script with facility matching and full debug..."
+	$(VENV_PYTHON) $(SCRIPT) -vv
 
 # Clean up virtual environment
 clean:
@@ -74,12 +84,14 @@ help:
 	@echo "  make install                 - Install/update dependencies in existing venv"
 	@echo ""
 	@echo "Dry-run (safe testing):"
-	@echo "  make dry-run                      - Run in dry-run mode (facility matching - default)"
-	@echo "  make dry-run-verbose              - Run in dry-run mode with verbose logging (facility)"
+	@echo "  make dry-run                      - Run in dry-run mode (facility matching - default, summaries only)"
+	@echo "  make dry-run-v                    - Run in dry-run mode with tables (facility)"
+	@echo "  make dry-run-vv                   - Run in dry-run mode with full debug (facility)"
 	@echo ""
 	@echo "Execute (will kill jobs):"
-	@echo "  make run                          - Run script and kill jobs (facility matching - default)"
-	@echo "  make run-verbose                  - Run with verbose logging (facility matching)"
+	@echo "  make run                          - Run script and kill jobs (facility matching - default, summaries only)"
+	@echo "  make run-v                        - Run with tables (facility matching)"
+	@echo "  make run-vv                       - Run with full debug (facility matching)"
 	@echo ""
 	@echo "Maintenance:"
 	@echo "  make clean                   - Remove virtual environment and cache files"
