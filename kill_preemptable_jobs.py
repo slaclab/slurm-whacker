@@ -2245,6 +2245,7 @@ def calculate_minimum_jobs_needed(
         if target_mem_needed > 0
         else False
     )
+    logger.debug(f"insufficient_mem calculation: best_node_mem_freed={best_node_mem_freed:.1f}GB + max_free_mem={max_free_mem:.1f}GB = {best_node_mem_freed + max_free_mem:.1f}GB < target_mem_needed={target_mem_needed:.1f}GB => insufficient_mem={insufficient_mem}")
     insufficient_gpus = cumulative_gpus < target_gpus_needed
 
     return {
@@ -2518,15 +2519,23 @@ def display_resource_analysis(analysis: Dict) -> None:
         logger.info("")
 
 
-def select_jobs_to_terminate(sorted_jobs: List[Dict], analysis: Dict) -> List[Dict]:
+def select_jobs_to_terminate(sorted_jobs: List[Dict], analysis: Dict, node_mem_info: Optional[Dict[str, Dict[str, float]]] = None) -> List[Dict]:
     """
     Select which jobs to terminate based on resource requirements.
+
+    Args:
+        sorted_jobs: List of preemptable jobs sorted by priority
+        analysis: Analysis results from calculate_minimum_jobs_needed
+        node_mem_info: Optional node memory information for filtering viable nodes
 
     Returns:
         List of jobs to terminate
     """
     # If resources are insufficient even after killing all preemptable jobs, don't kill any
     # This prevents pointless terminations when the pending job cannot be satisfied
+    logger.debug(f"select_jobs_to_terminate: insufficient_mem={analysis.get('insufficient_mem')}, insufficient_cpus={analysis.get('insufficient_cpus')}, insufficient_gpus={analysis.get('insufficient_gpus')}")
+    logger.debug(f"select_jobs_to_terminate: total_mem_needed={analysis.get('total_mem_needed')}, best_node_for_mem={analysis.get('best_node_for_mem')}, mem_job_ids={analysis.get('mem_job_ids')}")
+
     if analysis.get("insufficient_mem"):
         logger.warning("Memory requirements cannot be satisfied on any single node - skipping termination selection")
         return []
@@ -2539,6 +2548,33 @@ def select_jobs_to_terminate(sorted_jobs: List[Dict], analysis: Dict) -> List[Di
 
     jobs_to_terminate = []
     mem_job_ids = analysis.get("mem_job_ids", set())
+
+    # Get the memory requirement and best node for memory
+    mem_needed = analysis.get("total_mem_needed", 0)
+    best_node_for_mem = analysis.get("best_node_for_mem")
+
+    # Build a set of nodes that can satisfy the memory requirement
+    # A node is viable if:
+    # 1. It's the best node for memory (already validated in calculate_minimum_jobs_needed), OR
+    # 2. It has enough free memory already (no need to kill jobs for memory)
+    viable_nodes = set()
+    if best_node_for_mem:
+        viable_nodes.add(best_node_for_mem)
+
+    # Also add nodes that have enough free memory without killing any jobs
+    if node_mem_info and mem_needed > 0:
+        for node_name, node_info in node_mem_info.items():
+            if node_info.get("free_mem_gb", 0) >= mem_needed:
+                viable_nodes.add(node_name)
+    elif mem_needed == 0:
+        # No memory requirement - all nodes are viable
+        for job in sorted_jobs:
+            viable_nodes.update(job.get("nodes", []))
+
+    # If we have viable nodes, filter jobs to only those on viable nodes
+    # This prevents killing jobs on nodes that can't help satisfy memory requirements
+    if viable_nodes:
+        logger.debug(f"Viable nodes for memory requirement ({mem_needed:.1f}GB): {sorted(viable_nodes)}")
 
     # First, add all jobs needed for memory (these MUST be killed together on same node)
     mem_jobs = []
@@ -2572,13 +2608,17 @@ def select_jobs_to_terminate(sorted_jobs: List[Dict], analysis: Dict) -> List[Di
                 ):
                     jobs_to_terminate.append(job)
 
-            # If still need more, add from any node
+            # If still need more, add from viable nodes only (not any node)
             for job in sorted_jobs:
                 if (
                     job["job_id"] not in mem_job_ids
                     and len(jobs_to_terminate) < analysis["min_jobs_needed"]
+                    and job not in jobs_to_terminate
                 ):
-                    jobs_to_terminate.append(job)
+                    # Only add if job is on a viable node
+                    job_nodes = set(job.get("nodes", []))
+                    if job_nodes & viable_nodes:
+                        jobs_to_terminate.append(job)
     else:
         # No memory jobs needed (memory already satisfied with free memory on some node)
         # Note: insufficient_mem case is handled at the start of this function
@@ -2586,10 +2626,13 @@ def select_jobs_to_terminate(sorted_jobs: List[Dict], analysis: Dict) -> List[Di
         gpus_needed = analysis["total_gpus_needed"]
 
         # Group jobs by node to find if any single node can satisfy all requirements
+        # Only consider viable nodes (those that can satisfy memory requirement)
         jobs_by_node = defaultdict(list)
         for job in sorted_jobs:
             for node in job.get("nodes", []):
-                jobs_by_node[node].append(job)
+                # Only include jobs on viable nodes
+                if node in viable_nodes:
+                    jobs_by_node[node].append(job)
 
         # Try to find a single node that can satisfy all requirements
         best_single_node = None
@@ -2642,6 +2685,7 @@ def select_jobs_to_terminate(sorted_jobs: List[Dict], analysis: Dict) -> List[Di
             )
         else:
             # No single node can satisfy requirements, fall back to multi-node approach
+            # Only use jobs from viable nodes
             best_node = analysis.get("best_node_for_mem")
 
             if best_node:
@@ -2652,13 +2696,16 @@ def select_jobs_to_terminate(sorted_jobs: List[Dict], analysis: Dict) -> List[Di
                     ] and best_node in job.get("nodes", []):
                         jobs_to_terminate.append(job)
 
-            # Add more jobs from any node until we reach min_jobs_needed
+            # Add more jobs from viable nodes only (not any node)
             for job in sorted_jobs:
                 if (
                     job not in jobs_to_terminate
                     and len(jobs_to_terminate) < analysis["min_jobs_needed"]
                 ):
-                    jobs_to_terminate.append(job)
+                    # Only add if job is on a viable node
+                    job_nodes = set(job.get("nodes", []))
+                    if job_nodes & viable_nodes:
+                        jobs_to_terminate.append(job)
 
     return jobs_to_terminate
 
@@ -2831,7 +2878,7 @@ def process_partition(
     analysis = calculate_minimum_jobs_needed(pending_jobs, sorted_jobs, node_mem_info)
 
     # Select jobs to terminate
-    jobs_to_terminate = select_jobs_to_terminate(sorted_jobs, analysis)
+    jobs_to_terminate = select_jobs_to_terminate(sorted_jobs, analysis, node_mem_info)
 
     return {
         "partition": partition,
@@ -3657,7 +3704,7 @@ def process_account(
         partition_analyses[partition] = analysis
 
         # Select jobs to terminate for this partition
-        partition_jobs_to_terminate = select_jobs_to_terminate(partition_preemptable, analysis)
+        partition_jobs_to_terminate = select_jobs_to_terminate(partition_preemptable, analysis, node_mem_info)
         all_jobs_to_terminate.extend(partition_jobs_to_terminate)
 
     # Log nodes being considered (only from preemptable jobs on relevant partitions)
