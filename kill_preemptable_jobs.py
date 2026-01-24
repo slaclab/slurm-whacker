@@ -2525,6 +2525,18 @@ def select_jobs_to_terminate(sorted_jobs: List[Dict], analysis: Dict) -> List[Di
     Returns:
         List of jobs to terminate
     """
+    # If resources are insufficient even after killing all preemptable jobs, don't kill any
+    # This prevents pointless terminations when the pending job cannot be satisfied
+    if analysis.get("insufficient_mem"):
+        logger.warning("Memory requirements cannot be satisfied on any single node - skipping termination selection")
+        return []
+    if analysis.get("insufficient_cpus"):
+        logger.warning("CPU requirements cannot be satisfied even after killing all preemptable jobs - skipping termination selection")
+        return []
+    if analysis.get("insufficient_gpus"):
+        logger.warning("GPU requirements cannot be satisfied even after killing all preemptable jobs - skipping termination selection")
+        return []
+
     jobs_to_terminate = []
     mem_job_ids = analysis.get("mem_job_ids", set())
 
@@ -2568,7 +2580,8 @@ def select_jobs_to_terminate(sorted_jobs: List[Dict], analysis: Dict) -> List[Di
                 ):
                     jobs_to_terminate.append(job)
     else:
-        # No memory jobs needed (memory already satisfied or not required)
+        # No memory jobs needed (memory already satisfied with free memory on some node)
+        # Note: insufficient_mem case is handled at the start of this function
         cpus_needed = analysis["total_cpus_needed"]
         gpus_needed = analysis["total_gpus_needed"]
 
