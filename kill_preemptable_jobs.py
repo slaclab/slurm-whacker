@@ -11,6 +11,7 @@ Usage:
 
 import subprocess
 import sys
+import time
 from collections import defaultdict
 from typing import Any, Dict, List, Optional, Set
 
@@ -34,7 +35,13 @@ def setup_logger(verbosity: int = 0):
     Configure loguru logger based on verbosity level.
 
     Args:
-        verbosity: 0 = summaries only, 1 = summaries + tables, 2 = summaries + tables + debug
+        verbosity: 0 = minimal single-line output (daemon mode)
+                   1 = info + summary tables
+                   2 = debug level with all details
+
+    Colors are automatically enabled when running in an interactive terminal,
+    regardless of verbosity level. When output is piped or redirected, colors
+    are disabled for clean log parsing.
     """
     global VERBOSITY
     VERBOSITY = verbosity
@@ -42,16 +49,24 @@ def setup_logger(verbosity: int = 0):
     logger.remove()  # Remove default handler
 
     # Set log level based on verbosity
-    # 0 and 1: INFO level (tables are controlled by VERBOSITY check in display_table)
+    # 0: INFO level, minimal output for daemon/production parsing
+    # 1: INFO level with tables
     # 2: DEBUG level (shows all debug messages)
     log_level = "DEBUG" if verbosity >= 2 else "INFO"
 
-    # Add handler with custom format
+    # Auto-detect if we're running in an interactive terminal
+    # Colors are enabled if stderr is a TTY (interactive terminal)
+    # This allows colorized output when running manually, but clean
+    # output when running as a daemon or piping to files/other commands
+    is_interactive = sys.stderr.isatty()
+
+    # Use structured format suitable for log parsing in daemon mode
+    # Format: timestamp | level | message
     logger.add(
         sys.stderr,
-        format="<cyan>{time:YYYY-MM-DDTHH:mm:ss}</cyan> | <level>{level: <8}</level> | <level>{message}</level>",
+        format="{time:YYYY-MM-DDTHH:mm:ssZ} | {level: <8} | {message}",
         level=log_level,
-        colorize=True,
+        colorize=is_interactive,
     )
 
 
@@ -244,7 +259,7 @@ def display_table(
     title: str,
     columns: List[TableColumn],
     rows: List[List[Any]],
-    log_level: str = "info",
+    log_level: str = "debug",
     separator_width: Optional[int] = None,
     separator_char: str = "="
 ) -> None:
@@ -255,12 +270,13 @@ def display_table(
         title: Table title
         columns: List of TableColumn definitions
         rows: List of row data (each row is a list of values matching columns)
-        log_level: Logging level - 'info', 'warning', 'error', 'debug'
+        log_level: Logging level - 'info', 'warning', 'error', 'debug' (default: debug)
         separator_width: Width of separator lines (calculated from columns if None)
         separator_char: Character to use for title separators ('=' for major steps, '-' for sub-steps)
     """
-    # Skip table display if verbosity < 1 (unless it's an error/warning level)
-    if VERBOSITY < 1 and log_level not in ["error", "warning"]:
+    # Tables are always debug level in daemon mode (verbosity 0)
+    # Only show tables at requested level if verbosity >= 1
+    if VERBOSITY < 1:
         return
 
     # Get the appropriate logger method
@@ -450,7 +466,7 @@ def get_account_usage(account: str) -> Optional[Dict[str, Any]]:
     output = run_command(cmd)
 
     if not output:
-        logger.info(f"No running jobs found for account: {account}")
+        logger.debug(f"No running jobs found for account: {account}")
         return None
 
     # First pass: collect job data and identify jobs needing scontrol lookup
@@ -620,9 +636,9 @@ def get_account_usage(account: str) -> Optional[Dict[str, Any]]:
         "jobs": jobs,
     }
 
-    logger.info(
-        f"Account {account} usage: {len(jobs)} jobs, {total_cpus} CPUs, "
-        f"{total_mem_gb:.1f} GB memory, {total_gpus} GPUs, {len(all_nodes)} nodes"
+    logger.debug(
+        f"account_usage account={account} jobs={len(jobs)} cpus={total_cpus} "
+        f"mem_gb={total_mem_gb:.1f} gpus={total_gpus} nodes={len(all_nodes)}"
     )
 
     return result
@@ -899,9 +915,7 @@ def get_pending_jobs_with_assocgrpnodelimit() -> Dict[str, List[Dict[str, str]]]
     Returns:
         Dictionary mapping account names to lists of pending job dictionaries
     """
-    logger.info("=" * 150)
-    logger.info("Querying for pending jobs with AssocGrpNodeLimit...")
-    logger.info("=" * 150)
+    logger.debug("Querying for pending jobs with AssocGrpNodeLimit...")
 
     cmd = [
         "squeue",
@@ -1037,9 +1051,7 @@ def get_nodes_by_account(accounts: Set[str], pending_partitions_by_facility: Opt
         return {}
 
     facilities = {get_facility_from_account(acc) for acc in accounts}
-    logger.info(
-        f"Querying nodes used by facilities: {', '.join(sorted(facilities))}..."
-    )
+    logger.debug(f"Querying nodes used by facilities: {', '.join(sorted(facilities))}")
 
     # Include partition in query so we can filter by it
     cmd = ["squeue", "--states=RUNNING", "--format=%i|%a|%N|%P", "--noheader"]
@@ -1074,9 +1086,7 @@ def get_nodes_by_account(accounts: Set[str], pending_partitions_by_facility: Opt
             matching_jobs.append((job_id, account, nodelist))
             unique_nodelists.add(nodelist)
 
-    logger.info(
-        f"Found {len(matching_jobs)} matching jobs with {len(unique_nodelists)} unique nodelists"
-    )
+    logger.debug(f"Found {len(matching_jobs)} matching jobs with {len(unique_nodelists)} unique nodelists")
 
     # Second pass: expand unique nodelists and organize by account
     account_nodes = defaultdict(set)
@@ -1814,13 +1824,8 @@ def display_node_job_statistics(node_stats: Dict[str, Dict]) -> None:
         node_stats: Dictionary from get_node_job_statistics
     """
     if not node_stats:
-        logger.warning("No node statistics to display")
+        logger.debug("No node statistics to display")
         return
-
-    logger.info("")
-    logger.info("=" * 150)
-    logger.info("PER-NODE JOB STATISTICS")
-    logger.info("=" * 150)
 
     # Calculate totals
     total_preempt_jobs = sum(stats["preemptable_jobs"] for stats in node_stats.values())
@@ -1855,7 +1860,17 @@ def display_node_job_statistics(node_stats: Dict[str, Dict]) -> None:
         stats["free_resources"]["gpus"] for stats in node_stats.values()
     )
 
-    logger.info(f"Total nodes analyzed: {len(node_stats)} | Free: CPUs={total_free_cpus:.1f}, Mem={total_free_mem:.1f}GB, GPUs={total_free_gpus:.1f} | Preemptable jobs: {total_preempt_jobs} (CPUs={total_preempt_cpus:.1f}, Mem={total_preempt_mem:.1f}GB, GPUs={total_preempt_gpus:.1f}) | Non-preemptable: {total_non_preempt_jobs} (CPUs={total_non_preempt_cpus:.1f}, Mem={total_non_preempt_mem:.1f}GB, GPUs={total_non_preempt_gpus:.1f})")
+    # Single-line summary for info level
+    logger.info(f"node_stats nodes={len(node_stats)} free_cpus={total_free_cpus:.0f} free_mem_gb={total_free_mem:.1f} free_gpus={total_free_gpus:.0f} preempt_jobs={total_preempt_jobs} preempt_cpus={total_preempt_cpus:.0f} preempt_mem_gb={total_preempt_mem:.1f} preempt_gpus={total_preempt_gpus:.0f} non_preempt_jobs={total_non_preempt_jobs}")
+
+    # Detailed table output only in verbose mode
+    if VERBOSITY < 1:
+        return
+
+    logger.debug("")
+    logger.debug("=" * 150)
+    logger.debug("PER-NODE JOB STATISTICS")
+    logger.debug("=" * 150)
 
     # Group nodes by partition
     nodes_by_partition = defaultdict(list)
@@ -1866,7 +1881,7 @@ def display_node_job_statistics(node_stats: Dict[str, Dict]) -> None:
     # Display per partition
     for partition in sorted(nodes_by_partition.keys()):
         nodes_list = nodes_by_partition[partition]
-        logger.info(f"Partition: {partition} ({len(nodes_list)} nodes)")
+        logger.debug(f"Partition: {partition} ({len(nodes_list)} nodes)")
 
         # Prepare rows for table
         rows = []
@@ -1902,7 +1917,7 @@ def display_node_job_statistics(node_stats: Dict[str, Dict]) -> None:
             TableColumn("NP-GPUs", 8, "right"),
         ]
 
-        display_table("", columns, rows, log_level="info", separator_width=150)
+        display_table("", columns, rows, log_level="debug", separator_width=150)
 
 
 def parse_tres_value(tres_str: str, is_memory: bool = False) -> float:
@@ -1950,7 +1965,7 @@ def calculate_minimum_jobs_needed(
     Returns:
         Dictionary with analysis results
     """
-    logger.info("STEP 1: ANALYZING RESOURCE REQUIREMENTS")
+    logger.debug("STEP 1: ANALYZING RESOURCE REQUIREMENTS")
     # Sort pending jobs by resource requirements (largest first) to prioritize
     sorted_pending = sorted(
         pending_jobs,
@@ -2009,7 +2024,7 @@ def calculate_minimum_jobs_needed(
         target_mem_needed = max(target_mem_needed, mem)
         target_gpus_needed += gpus * job_count
 
-    logger.info(f"  Total pending jobs: {total_pending_job_count} | Largest: {max_cpus_needed:.0f} CPUs, {max_mem_needed:.1f}GB mem, {max_gpus_needed} GPUs | All jobs: {target_cpus_needed:.0f} CPUs, {target_mem_needed:.1f}GB mem, {target_gpus_needed} GPUs (CPUs/GPUs summed, Memory: largest must fit single node)")
+    logger.debug(f"  Total pending jobs: {total_pending_job_count} | Largest: {max_cpus_needed:.0f} CPUs, {max_mem_needed:.1f}GB mem, {max_gpus_needed} GPUs | All jobs: {target_cpus_needed:.0f} CPUs, {target_mem_needed:.1f}GB mem, {target_gpus_needed} GPUs (CPUs/GPUs summed, Memory: largest must fit single node)")
 
     # For memory analysis, group jobs by node
     jobs_by_node = defaultdict(list)
@@ -2035,7 +2050,7 @@ def calculate_minimum_jobs_needed(
     )
 
     if mem_needed_from_jobs > 0 and node_mem_info:
-        logger.info(f"STEP 2: MEMORY ANALYSIS (Per-Node) - Target: {target_mem_needed:.1f}GB | Free: {max_free_mem:.1f}GB (max) | Need to free: {mem_needed_from_jobs:.1f}GB")
+        logger.debug(f"STEP 2: MEMORY ANALYSIS (Per-Node) - Target: {target_mem_needed:.1f}GB | Free: {max_free_mem:.1f}GB (max) | Need to free: {mem_needed_from_jobs:.1f}GB")
 
         for node_name in sorted(jobs_by_node.keys()):
             if node_name not in node_mem_info:
@@ -2095,23 +2110,23 @@ def calculate_minimum_jobs_needed(
                     logger.debug(f"  Node {node_name} accepted: can free {cumulative_mem:.1f}GB ({jobs_needed_on_node} preemptable jobs), non-terminatable={non_terminatable_mem:.1f}GB, pending needs {target_mem_needed:.1f}GB, total capacity={total_node_mem:.1f}GB, would use {non_terminatable_mem + target_mem_needed:.1f}GB")
             elif total_available >= target_mem_needed and not fits_on_node:
                 # Log why this node was rejected despite having enough to free
-                logger.warning(f"  ✗ Node {node_name} rejected: killing {jobs_needed_on_node} preemptable job(s) would free {cumulative_mem:.1f}GB, but non-preemptable jobs use {non_terminatable_mem:.1f}GB + pending job needs {target_mem_needed:.1f}GB = {non_terminatable_mem + target_mem_needed:.1f}GB > node capacity {total_node_mem:.1f}GB (total {len(node_jobs)} preemptable jobs on node: {total_preemptable_mem:.1f}GB)")
+                logger.debug(f"  Node {node_name} rejected: killing {jobs_needed_on_node} preemptable job(s) would free {cumulative_mem:.1f}GB, but non-preemptable jobs use {non_terminatable_mem:.1f}GB + pending job needs {target_mem_needed:.1f}GB = {non_terminatable_mem + target_mem_needed:.1f}GB > node capacity {total_node_mem:.1f}GB (total {len(node_jobs)} preemptable jobs on node: {total_preemptable_mem:.1f}GB)")
             elif total_available < target_mem_needed:
                 # Not enough memory even after killing all preemptable jobs
                 logger.debug(f"  Node {node_name} skipped: can only free {cumulative_mem:.1f}GB + {free_mem:.1f}GB free = {total_available:.1f}GB < {target_mem_needed:.1f}GB needed")
 
         if best_node_for_mem:
-            logger.info(f"  ✓ Memory Decision: Node {best_node_for_mem} | Free: {node_mem_info[best_node_for_mem]['free_mem_gb']:.1f}GB + Will free: {best_node_mem_freed:.1f}GB ({len(best_node_jobs_needed)} jobs) = {node_mem_info[best_node_for_mem]['free_mem_gb'] + best_node_mem_freed:.1f}GB / {target_mem_needed:.1f}GB needed")
+            logger.debug(f"  Memory Decision: Node {best_node_for_mem} | Free: {node_mem_info[best_node_for_mem]['free_mem_gb']:.1f}GB + Will free: {best_node_mem_freed:.1f}GB ({len(best_node_jobs_needed)} jobs) = {node_mem_info[best_node_for_mem]['free_mem_gb'] + best_node_mem_freed:.1f}GB / {target_mem_needed:.1f}GB needed")
         else:
-            logger.warning(f"  ⚠️  Cannot satisfy {target_mem_needed:.1f}GB memory requirement on any single node!")
+            logger.debug(f"  Cannot satisfy {target_mem_needed:.1f}GB memory requirement on any single node")
     elif memory_already_satisfied and node_mem_info:
         # Find which node has the most free memory - this is the best node to use
         best_node_for_mem = max(
             node_mem_info.keys(), key=lambda n: node_mem_info[n]["free_mem_gb"]
         )
-        logger.info(f"STEP 2: MEMORY ANALYSIS (Per-Node) - ✓ Target: {target_mem_needed:.1f}GB | Sufficient memory available: {max_free_mem:.1f}GB on {best_node_for_mem} (no jobs to kill)")
+        logger.debug(f"STEP 2: MEMORY ANALYSIS (Per-Node) - Target: {target_mem_needed:.1f}GB | Sufficient memory available: {max_free_mem:.1f}GB on {best_node_for_mem} (no jobs to kill)")
 
-    logger.info(f"STEP 3: CPU & GPU ANALYSIS (aggregates across nodes) - Target: CPUs={target_cpus_needed:.0f}, GPUs={target_gpus_needed} | Evaluating preemptable jobs (by priority, lowest first)")
+    logger.debug(f"STEP 3: CPU & GPU ANALYSIS (aggregates across nodes) - Target: CPUs={target_cpus_needed:.0f}, GPUs={target_gpus_needed} | Evaluating preemptable jobs (by priority, lowest first)")
 
     # Calculate cumulative CPUs and GPUs (these CAN be aggregated across nodes)
     cumulative_cpus = 0.0
@@ -2186,17 +2201,10 @@ def calculate_minimum_jobs_needed(
                 else 0
             )
 
-            logger.info("")
-            logger.info("┌" + "─" * 98 + "┐")
-            logger.info("│ STEP 4: DETERMINING MINIMUM JOB SET" + " " * 61 + "│")
-            logger.info("└" + "─" * 98 + "┘")
-
             mem_status = f"Memory: {jobs_for_mem} job(s) required (provide {mem_jobs_cpus:.0f} CPUs, {mem_jobs_gpus} GPUs)" if jobs_for_mem > 0 else "Memory: Already satisfied"
             cpu_status = f"CPU: Satisfied at job #{cpu_satisfied_at}" if cpu_satisfied_at else "CPU: Already satisfied"
             gpu_status = f"GPU: Satisfied at job #{gpu_satisfied_at}" if gpu_satisfied_at else "GPU: Already satisfied"
-            logger.info(f"  • {mem_status} | {cpu_status} | {gpu_status}")
-
-            logger.info("")
+            logger.debug(f"STEP 4: DETERMINING MINIMUM JOB SET - {mem_status} | {cpu_status} | {gpu_status}")
 
             # Do memory jobs alone satisfy all requirements?
             if (
@@ -2206,10 +2214,7 @@ def calculate_minimum_jobs_needed(
             ):
                 # Memory jobs provide everything we need
                 min_jobs_needed = jobs_for_mem
-                logger.info(
-                    "  ✓ Decision: Memory-required jobs ALONE satisfy ALL requirements!"
-                )
-                logger.info(f"    → Minimum jobs to kill: {min_jobs_needed}")
+                logger.debug(f"Decision: Memory-required jobs ALONE satisfy ALL requirements, min_jobs_to_kill={min_jobs_needed}")
             else:
                 # Need additional jobs beyond memory jobs for CPU/GPU
                 min_jobs_needed = max(
@@ -2217,14 +2222,9 @@ def calculate_minimum_jobs_needed(
                     jobs_for_mem if jobs_for_mem > 0 else 0,
                     jobs_for_gpu if jobs_for_gpu > 0 else 0,
                 )
-                logger.info(
-                    "  ✓ Decision: Need additional jobs beyond memory requirement for CPU/GPU"
-                )
-                logger.info(
-                    f"    → Must kill first {min_jobs_needed} job(s) to meet all constraints"
-                )
-                logger.info(
-                    f"      (max of: CPU={jobs_for_cpu if jobs_for_cpu > 0 else 0}, "
+                logger.debug(
+                    f"Decision: Need additional jobs beyond memory requirement, min_jobs_to_kill={min_jobs_needed} "
+                    f"(max of: CPU={jobs_for_cpu if jobs_for_cpu > 0 else 0}, "
                     f"MEM={jobs_for_mem if jobs_for_mem > 0 else 0}, "
                     f"GPU={jobs_for_gpu if jobs_for_gpu > 0 else 0})"
                 )
@@ -2355,13 +2355,8 @@ def display_pending_jobs_summary(pending_jobs: List[Dict]) -> None:
         pending_jobs: List of pending job dictionaries
     """
     if not pending_jobs:
-        logger.warning("No pending jobs to summarize")
+        logger.debug("No pending jobs to summarize")
         return
-
-    logger.info("")
-    logger.info("=" * 100)
-    logger.info("PENDING JOBS SUMMARY")
-    logger.info("=" * 100)
 
     # Aggregate statistics by (facility, repo, user) tuple
     def make_entry_stats():
@@ -2432,8 +2427,24 @@ def display_pending_jobs_summary(pending_jobs: List[Dict]) -> None:
         total_mem_gb += mem_gb * job_count
         total_gpus += gpus * job_count
 
-    # Display overall summary
-    logger.info(f"Total pending jobs: {total_jobs} | Resources requested: {total_cpus} CPUs, {total_mem_gb:.1f}GB, {total_gpus} GPUs")
+    # Single-line summary for info level
+    unique_facilities = set()
+    unique_users = set()
+    for job in pending_jobs:
+        parsed = parse_account(job["account"])
+        unique_facilities.add(parsed["facility"])
+        unique_users.add(job["user"])
+
+    logger.info(f"pending_jobs_summary jobs={total_jobs} facilities={len(unique_facilities)} users={len(unique_users)} cpus={total_cpus} mem_gb={total_mem_gb:.1f} gpus={total_gpus}")
+
+    # Detailed table only in verbose mode
+    if VERBOSITY < 1:
+        return
+
+    logger.debug("")
+    logger.debug("=" * 100)
+    logger.debug("PENDING JOBS SUMMARY")
+    logger.debug("=" * 100)
 
     # Display single consolidated table
     # Sort entries by facility, then repo, then user
@@ -2471,35 +2482,31 @@ def display_pending_jobs_summary(pending_jobs: List[Dict]) -> None:
         TableColumn("Partition", 12, "left"),
     ]
 
-    display_table("", columns, rows, log_level="info", separator_width=100)
+    display_table("", columns, rows, log_level="debug", separator_width=100)
 
 
-def display_resource_analysis(analysis: Dict) -> None:
-    """Display resource requirements analysis results."""
-    logger.info(f"DECISION SUMMARY: Minimum jobs to terminate: {analysis['min_jobs_needed']} of {len(analysis.get('all_candidates', []))} candidates | Jobs per constraint: CPU={analysis['jobs_for_cpu']}, Memory={analysis['jobs_for_mem']}, GPU={analysis['jobs_for_gpu']}")
+def display_resource_analysis(analysis: Dict, partition: str = "unknown") -> None:
+    """Display resource requirements analysis results.
 
-    # Check and display each resource with warning if insufficient
-    cpu_status = "⚠️ INSUFFICIENT" if analysis["insufficient_cpus"] else ("✓ SUFFICIENT" if analysis["cumulative_cpus_at_min"] >= analysis["total_cpus_needed"] else "")
-    cpu_msg = f"CPUs: {analysis['cumulative_cpus_at_min']:.0f} (need {analysis['total_cpus_needed']:.0f}) {cpu_status}"
-
-    # Display memory accounting (per-node basis)
+    Args:
+        analysis: Analysis results dictionary from calculate_minimum_jobs_needed
+        partition: Name of the partition being analyzed
+    """
     total_mem_freed = analysis["cumulative_mem_at_min"] + analysis["free_mem_available"]
 
-    if analysis["insufficient_mem"]:
-        mem_status = "⚠️ INSUFFICIENT"
-        mem_msg = f"Memory: {total_mem_freed:.1f}GB (need {analysis['total_mem_needed']:.1f}GB on single node) {mem_status}"
-    elif analysis["best_node_for_mem"]:
-        mem_status = "✓ SUFFICIENT" if total_mem_freed >= analysis["total_mem_needed"] else ""
-        mem_msg = f"Memory: {total_mem_freed:.1f}GB ({analysis['free_mem_available']:.1f}GB free + {analysis['cumulative_mem_at_min']:.1f}GB freed) / {analysis['total_mem_needed']:.1f}GB on node {analysis['best_node_for_mem']} {mem_status}"
-    else:
-        mem_status = "✓ SUFFICIENT" if total_mem_freed >= analysis["total_mem_needed"] else ""
-        mem_msg = f"Memory: {total_mem_freed:.1f}GB (need {analysis['total_mem_needed']:.1f}GB) {mem_status}"
+    # Build status indicators
+    cpu_ok = not analysis["insufficient_cpus"]
+    mem_ok = not analysis["insufficient_mem"]
+    gpu_ok = not analysis["insufficient_gpus"]
 
-    gpu_status = "⚠️ INSUFFICIENT" if analysis["insufficient_gpus"] else ("✓ SUFFICIENT" if analysis["cumulative_gpus_at_min"] >= analysis["total_gpus_needed"] else "")
-    gpu_msg = f"GPUs: {analysis['cumulative_gpus_at_min']} (need {analysis['total_gpus_needed']}) {gpu_status}"
-
-    logger.info(f"Resources freed by terminating {analysis['min_jobs_needed']} job(s): {cpu_msg} | {mem_msg} | {gpu_msg}")
-    logger.info("Note: CPUs/GPUs aggregate across nodes; Memory must fit on single node")
+    # Single-line summary for info level
+    logger.info(
+        f"resource_analysis partition={partition} min_jobs_to_kill={analysis['min_jobs_needed']} "
+        f"cpus_freed={analysis['cumulative_cpus_at_min']:.0f}/{analysis['total_cpus_needed']:.0f} "
+        f"mem_freed_gb={total_mem_freed:.1f}/{analysis['total_mem_needed']:.1f} "
+        f"gpus_freed={analysis['cumulative_gpus_at_min']}/{analysis['total_gpus_needed']} "
+        f"cpu_ok={cpu_ok} mem_ok={mem_ok} gpu_ok={gpu_ok}"
+    )
 
     # Display overall warning if any resource is insufficient
     if (
@@ -2514,21 +2521,18 @@ def display_resource_analysis(analysis: Dict) -> None:
                 analysis["cumulative_mem_at_min"] + analysis["free_mem_available"]
             )
             issues.append(
-                f"Memory: need {analysis['total_mem_needed']:.1f}GB, can only free {total_mem_available:.1f}GB"
+                f"mem={analysis['total_mem_needed']:.1f}GB_needed/{total_mem_available:.1f}GB_available"
             )
         if analysis["insufficient_cpus"]:
             issues.append(
-                f"CPUs: need {analysis['total_cpus_needed']:.0f}, can only free {analysis['cumulative_cpus_at_min']:.0f}"
+                f"cpus={analysis['total_cpus_needed']:.0f}_needed/{analysis['cumulative_cpus_at_min']:.0f}_available"
             )
         if analysis["insufficient_gpus"]:
             issues.append(
-                f"GPUs: need {analysis['total_gpus_needed']}, can only free {analysis['cumulative_gpus_at_min']}"
+                f"gpus={analysis['total_gpus_needed']}_needed/{analysis['cumulative_gpus_at_min']}_available"
             )
 
-        logger.warning(
-            f"⚠️  WARNING: Insufficient resources even after killing all preemptable jobs! {' | '.join(issues)}"
-        )
-        logger.info("")
+        logger.debug(f"insufficient_resources partition={partition} {' '.join(issues)}")
 
 
 def select_jobs_to_terminate(sorted_jobs: List[Dict], analysis: Dict, node_mem_info: Optional[Dict[str, Dict[str, float]]] = None) -> List[Dict]:
@@ -2549,13 +2553,13 @@ def select_jobs_to_terminate(sorted_jobs: List[Dict], analysis: Dict, node_mem_i
     logger.debug(f"select_jobs_to_terminate: total_mem_needed={analysis.get('total_mem_needed')}, best_node_for_mem={analysis.get('best_node_for_mem')}, mem_job_ids={analysis.get('mem_job_ids')}")
 
     if analysis.get("insufficient_mem"):
-        logger.warning("Memory requirements cannot be satisfied on any single node - skipping termination selection")
+        logger.debug("insufficient_mem reason=no_single_node_can_satisfy action=skip_termination")
         return []
     if analysis.get("insufficient_cpus"):
-        logger.warning("CPU requirements cannot be satisfied even after killing all preemptable jobs - skipping termination selection")
+        logger.debug("insufficient_cpus reason=cannot_satisfy_after_killing_all action=skip_termination")
         return []
     if analysis.get("insufficient_gpus"):
-        logger.warning("GPU requirements cannot be satisfied even after killing all preemptable jobs - skipping termination selection")
+        logger.debug("insufficient_gpus reason=cannot_satisfy_after_killing_all action=skip_termination")
         return []
 
     jobs_to_terminate = []
@@ -2692,9 +2696,7 @@ def select_jobs_to_terminate(sorted_jobs: List[Dict], analysis: Dict, node_mem_i
         # If we found a single node that can satisfy all requirements, use only those jobs
         if best_single_node:
             jobs_to_terminate.extend(best_single_node_jobs)
-            logger.info(
-                f"Optimized: All requirements satisfied by killing {len(best_single_node_jobs)} job(s) on single node {best_single_node} (avoiding waste)"
-            )
+            logger.debug(f"Optimized: All requirements satisfied by killing {len(best_single_node_jobs)} job(s) on single node {best_single_node}")
         else:
             # No single node can satisfy requirements, fall back to multi-node approach
             # Only use jobs from viable nodes
@@ -2726,16 +2728,21 @@ def display_all_jobs_with_status(
     sorted_jobs: List[Dict], jobs_to_terminate: List[Dict]
 ) -> None:
     """Display all jobs with their termination status."""
-    logger.info("=" * 70)
-    logger.info("ALL TERMINATABLE JOBS (Sorted by Priority)")
-    logger.info("=" * 70)
-    logger.info(f"Total preemptable jobs: {len(sorted_jobs)} | WILL BE KILLED: {len(jobs_to_terminate)} (★) | PRESERVED: {len(sorted_jobs) - len(jobs_to_terminate)} (○)")
-    logger.info("")
+    # Single-line summary for info level
+    logger.info(f"terminatable_jobs total={len(sorted_jobs)} to_kill={len(jobs_to_terminate)} to_preserve={len(sorted_jobs) - len(jobs_to_terminate)}")
+
+    # Detailed table only in verbose mode
+    if VERBOSITY < 1:
+        return
+
+    logger.debug("=" * 70)
+    logger.debug("ALL TERMINATABLE JOBS (Sorted by Priority)")
+    logger.debug("=" * 70)
 
     # Print header
     header = f"{'Status':<7} {'#':<4} {'Job ID':<14} {'User':<10} {'Account':<30} {'Facility':<10} {'Repo':<12} {'Priority':<8} {'CPUs':<5} {'Mem':<8} {'GPUs':<5} {'Partition':<10} {'Nodes':<5} {'Nodelist'}"
-    logger.info(header)
-    logger.info("-" * 170)
+    logger.debug(header)
+    logger.debug("-" * 170)
 
     # Create a set of job IDs that will be killed for fast lookup
     jobs_to_kill_ids = {job["job_id"] for job in jobs_to_terminate}
@@ -2772,14 +2779,9 @@ def display_all_jobs_with_status(
             partition_name = partition_name[:7] + "..."
 
         line = f"{status:<7} {idx:<4} {job['job_id']:<14} {job['user']:<10} {account:<30} {facility:<10} {repo:<12} {job['priority']:<8} {cpus:<5} {mem:<8} {gpus:<5} {partition_name:<10} {node_count:<5} {nodelist}"
+        logger.debug(line)
 
-        # Use different log level for visual distinction
-        if job["job_id"] in jobs_to_kill_ids:
-            logger.warning(line)
-        else:
-            logger.info(line)
-
-    logger.info("")
+    logger.debug("")
 
 
 def execute_job_termination(
@@ -2792,17 +2794,9 @@ def execute_job_termination(
     remaining_jobs = sorted_jobs[analysis["min_jobs_needed"] :]
 
     if dry_run:
-        logger.warning("=" * 70)
-        logger.warning("DRY-RUN MODE: Would cancel the minimum set of jobs:")
-        logger.warning("=" * 70)
-        logger.warning(
-            f"This will kill {len(jobs_to_terminate)} of {len(sorted_jobs)} preemptable jobs (minimum needed). Run without --dry-run to actually cancel these jobs."
-        )
+        job_ids = [job["job_id"] for job in jobs_to_terminate]
+        logger.info(f"dry_run=true jobs_to_kill={len(jobs_to_terminate)} job_ids={','.join(job_ids)}")
     else:
-        logger.info("=" * 70)
-        logger.info("Proceeding to cancel preemptable jobs...")
-        logger.info("=" * 70)
-
         success_count = 0
         fail_count = 0
 
@@ -2810,24 +2804,17 @@ def execute_job_termination(
             facility = get_facility_from_account(job["account"])
 
             if kill_job(job["job_id"]):
-                logger.success(
-                    f"[{idx}/{len(jobs_to_terminate)}] ✓ Canceled job {job['job_id']}: user={job['user']}, account={job['account']} (facility={facility}), priority={job['priority']}, nodes={len(job['nodes'])}"
+                logger.info(
+                    f"job_canceled job_id={job['job_id']} user={job['user']} account={job['account']} facility={facility} priority={job['priority']} nodes={len(job['nodes'])}"
                 )
                 success_count += 1
             else:
                 logger.error(
-                    f"[{idx}/{len(jobs_to_terminate)}] ✗ Failed to cancel job {job['job_id']}: user={job['user']}, account={job['account']} (facility={facility}), priority={job['priority']}, nodes={len(job['nodes'])}"
+                    f"job_cancel_failed job_id={job['job_id']} user={job['user']} account={job['account']} facility={facility} priority={job['priority']} nodes={len(job['nodes'])}"
                 )
                 fail_count += 1
 
-        logger.info("=" * 70)
-        logger.success(
-            f"FINAL SUMMARY: {success_count} job(s) canceled successfully, {fail_count} failed"
-        )
-        logger.info(
-            f"Preserved: {len(remaining_jobs)} preemptable jobs were not killed"
-        )
-        logger.info("=" * 70)
+        logger.info(f"termination_complete success={success_count} failed={fail_count} preserved={len(remaining_jobs)}")
 
 
 def group_jobs_by_partition(jobs: List[Dict]) -> Dict[str, List[Dict]]:
@@ -2865,15 +2852,11 @@ def process_partition(
     Returns:
         Dictionary with analysis results and jobs to terminate for this partition
     """
-    logger.info("")
-    logger.info("=" * 100)
-    logger.info(f"PROCESSING PARTITION: {partition}")
-    logger.info("=" * 100)
-    logger.info(f"Pending: {len(pending_jobs)}, Preemptable: {len(preemptable_jobs)}")
+    logger.debug(f"Processing partition: {partition} with {len(pending_jobs)} pending, {len(preemptable_jobs)} preemptable")
 
     if not preemptable_jobs:
-        logger.warning(
-            f"No preemptable jobs found in partition '{partition}' - cannot free resources"
+        logger.debug(
+            f"no_preemptable_jobs partition={partition} reason=none_found"
         )
         return {
             "partition": partition,
@@ -2913,11 +2896,7 @@ def process_facility_consolidation(account_results: List[Dict], preemptable_jobs
         account_results: List of results from process_account for each account
         preemptable_jobs: List of all preemptable jobs
     """
-    logger.info("")
-    logger.info("=" * 100)
-    logger.info("FACILITY-BASED PROCESSING")
-    logger.info("=" * 100)
-    logger.info("Analyzing job placement by facility to identify consolidation opportunities.")
+    logger.debug("Analyzing job placement by facility to identify consolidation opportunities")
 
     # Group accounts by facility
     facility_groups: Dict[str, List[Dict]] = {}
@@ -2930,7 +2909,7 @@ def process_facility_consolidation(account_results: List[Dict], preemptable_jobs
             facility_groups[facility] = []
         facility_groups[facility].append(result)
 
-    logger.info(f"Found {len(facility_groups)} unique facility/facilities: {', '.join(sorted(facility_groups.keys()))}")
+    logger.debug(f"Found {len(facility_groups)} unique facility/facilities: {', '.join(sorted(facility_groups.keys()))}")
 
     # Process each facility
     for facility in sorted(facility_groups.keys()):
@@ -2947,18 +2926,16 @@ def process_facility(facility: str, facility_accounts: List[Dict], preemptable_j
         facility_accounts: List of account results for this facility
         preemptable_jobs: List of all preemptable jobs
     """
-    logger.info("-" * 100)
-    logger.info(f"FACILITY: {facility}")
-    logger.info("-" * 100)
-
     # Calculate facility-wide statistics
     total_accounts = len(facility_accounts)
     total_pending = sum(r["pending_count"] for r in facility_accounts)
     total_preemptable = sum(r["preemptable_count"] for r in facility_accounts)
     total_to_kill = sum(len(r["jobs_to_terminate"]) for r in facility_accounts)
 
-    accounts_list = ', '.join([result['account'] for result in facility_accounts])
-    logger.info(f"Accounts in facility: {total_accounts} ({accounts_list}) | Pending: {total_pending}, Preemptable: {total_preemptable}, To kill: {total_to_kill}")
+    accounts_list = ','.join([result['account'] for result in facility_accounts])
+
+    # Single-line summary for info level
+    logger.info(f"facility_process facility={facility} accounts={total_accounts} pending={total_pending} preemptable={total_preemptable} to_kill={total_to_kill}")
 
     # Get all jobs from this facility (both running and preemptable)
     # Exclude jobs with <facility>:default@<partition> accounts as they don't count against AssocGrpNodeLimit
@@ -2969,7 +2946,7 @@ def process_facility(facility: str, facility_accounts: List[Dict], preemptable_j
     ]
 
     if not facility_preemptable:
-        logger.info("No preemptable jobs from this facility.")
+        logger.debug(f"No preemptable jobs from facility {facility}")
         return
 
     # Analyze node distribution
@@ -2989,7 +2966,7 @@ def process_facility(facility: str, facility_accounts: List[Dict], preemptable_j
                 node_to_preemptable_jobs[node] = []
             node_to_preemptable_jobs[node].append(job)
 
-    if facility_nodes:
+    if facility_nodes and VERBOSITY >= 1:
         nodes_by_partition = {}
         for job in facility_preemptable:
             partition = job.get("partition", "unknown")
@@ -2997,23 +2974,20 @@ def process_facility(facility: str, facility_accounts: List[Dict], preemptable_j
                 nodes_by_partition[partition] = set()
             nodes_by_partition[partition].update(job.get("nodes", []))
 
-        logger.info("")
-        logger.info(f"📋 Discovered Nodes with Preemptable Jobs for Facility '{facility}': {len(facility_nodes)} total nodes")
-        logger.info("")
+        logger.debug("")
+        logger.debug(f"Discovered Nodes with Preemptable Jobs for Facility '{facility}': {len(facility_nodes)} total nodes")
+        logger.debug("")
 
         for partition in sorted(nodes_by_partition.keys()):
             nodes = sorted(nodes_by_partition[partition])
-            logger.info(f"  Partition '{partition}': {len(nodes)} nodes")
+            logger.debug(f"  Partition '{partition}': {len(nodes)} nodes")
 
             for node in nodes:
                 jobs_on_node = node_to_preemptable_jobs.get(node, [])
                 total_mem_gb = sum(job.get("mem_gb", 0) for job in jobs_on_node)
                 accounts_on_node = set(job.get("account", "") for job in jobs_on_node)
 
-                logger.info(f"    • Node: {node}")
-                logger.info(f"      - Preemptable jobs: {len(jobs_on_node)}")
-                logger.info(f"      - Total memory: {total_mem_gb:.2f} GB")
-                logger.info(f"      - Accounts: {', '.join(sorted(accounts_on_node))}")
+                logger.debug(f"    Node: {node} jobs={len(jobs_on_node)} mem_gb={total_mem_gb:.2f} accounts={','.join(sorted(accounts_on_node))}")
 
                 # Show job details for jobs that may be terminated
                 for job in jobs_on_node:
@@ -3021,9 +2995,9 @@ def process_facility(facility: str, facility_accounts: List[Dict], preemptable_j
                     account = job.get("account", "N/A")
                     mem_gb = job.get("mem_gb", 0)
                     state = job.get("state", "N/A")
-                    logger.info(f"        → JobID: {job_id}, Account: {account}, Memory: {mem_gb:.2f} GB, State: {state}")
+                    logger.debug(f"      job_id={job_id} account={account} mem_gb={mem_gb:.2f} state={state}")
 
-        logger.info("")
+        logger.debug("")
 
     # Display node distribution analysis
     display_facility_node_analysis(facility, node_distribution)
@@ -3098,28 +3072,32 @@ def display_facility_node_analysis(facility: str, distribution: Dict[str, Any]) 
     multi_account = len(distribution["multi_account_nodes"])
     fragmentation = distribution["fragmentation_score"]
 
-    if total_nodes > 0:
-        logger.info(f"Node Distribution Analysis: Total nodes: {total_nodes}, Single account: {single_account} ({single_account/total_nodes*100:.1f}%), Multiple accounts: {multi_account} ({multi_account/total_nodes*100:.1f}%), Fragmentation: {fragmentation:.2f}")
-    else:
-        logger.info(f"Node Distribution Analysis: Total nodes: 0, Single account: 0, Multiple accounts: 0, Fragmentation: {fragmentation:.2f}")
+    # Single-line summary for daemon mode
+    single_pct = (single_account / total_nodes * 100) if total_nodes > 0 else 0
+    multi_pct = (multi_account / total_nodes * 100) if total_nodes > 0 else 0
+    logger.info(f"node_distribution facility={facility} total_nodes={total_nodes} single_account={single_account} multi_account={multi_account} fragmentation={fragmentation:.2f}")
+
+    # Detailed output only in verbose mode
+    if VERBOSITY < 1:
+        return
 
     if fragmentation > 0.3:
-        logger.info("⚠️  High fragmentation detected - multiple accounts sharing many nodes")
+        logger.debug(f"High fragmentation detected for {facility} - multiple accounts sharing many nodes")
     elif fragmentation > 0.1:
-        logger.info("ℹ️  Moderate fragmentation - some node sharing across accounts")
+        logger.debug(f"Moderate fragmentation for {facility} - some node sharing across accounts")
     else:
-        logger.info("✓ Low fragmentation - good account-to-node consolidation")
+        logger.debug(f"Low fragmentation for {facility} - good account-to-node consolidation")
 
     # Show details of multi-account nodes
     if distribution["multi_account_nodes"]:
-        logger.info("Nodes with multiple accounts (consolidation opportunities):")
+        logger.debug("Nodes with multiple accounts (consolidation opportunities):")
         for node, accounts in sorted(distribution["multi_account_nodes"][:10]):  # Show first 10
             accounts_str = ", ".join(sorted(accounts))
             job_count = len(distribution["node_to_jobs"][node])
-            logger.info(f"  → {node}: {len(accounts)} accounts ({accounts_str}), {job_count} jobs")
+            logger.debug(f"  {node}: {len(accounts)} accounts ({accounts_str}), {job_count} jobs")
 
         if len(distribution["multi_account_nodes"]) > 10:
-            logger.info(f"  ... and {len(distribution['multi_account_nodes']) - 10} more nodes")
+            logger.debug(f"  ... and {len(distribution['multi_account_nodes']) - 10} more nodes")
 
 
 def display_summary(account_results: List[Dict]) -> None:
@@ -3130,17 +3108,10 @@ def display_summary(account_results: List[Dict]) -> None:
     Args:
         account_results: List of results from process_account for each account
     """
-    logger.info("")
-    logger.info("=" * 100)
-    logger.info("SUMMARY")
-    logger.info("=" * 100)
-
     # Overall statistics
     total_to_kill = sum(len(r["jobs_to_terminate"]) for r in account_results)
     total_pending = sum(r["pending_count"] for r in account_results)
     total_preemptable = sum(r["preemptable_count"] for r in account_results)
-
-    logger.info(f"Overall: Accounts: {len(account_results)}, Pending: {total_pending}, Preemptable: {total_preemptable}, To terminate: {total_to_kill}")
 
     # Group by facility for summary
     facility_summary: Dict[str, Dict] = {}
@@ -3175,13 +3146,25 @@ def display_summary(account_results: List[Dict]) -> None:
         if at_limit:
             facility_summary[facility]["accounts_at_limit"] += 1
 
-    # Display facility-level summary
-    logger.info(f"Facilities: {len(facility_summary)}, Accounts with kills: {accounts_with_kills}/{len(account_results)}, Accounts at limit: {accounts_at_limit}/{len(account_results)}")
+    # Single-line summary for daemon mode
+    facility_names = ",".join(sorted(facility_summary.keys()))
+    logger.info(f"summary accounts={len(account_results)} facilities={len(facility_summary)} pending={total_pending} preemptable={total_preemptable} to_kill={total_to_kill} accounts_with_kills={accounts_with_kills} accounts_at_limit={accounts_at_limit}")
+
+    # Detailed output only in verbose mode
+    if VERBOSITY < 1:
+        return
+
+    logger.debug("")
+    logger.debug("=" * 100)
+    logger.debug("SUMMARY")
+    logger.debug("=" * 100)
+    logger.debug(f"Overall: Accounts: {len(account_results)}, Pending: {total_pending}, Preemptable: {total_preemptable}, To terminate: {total_to_kill}")
+    logger.debug(f"Facilities: {len(facility_summary)}, Accounts with kills: {accounts_with_kills}/{len(account_results)}, Accounts at limit: {accounts_at_limit}/{len(account_results)}")
 
     for facility in sorted(facility_summary.keys()):
         summary = facility_summary[facility]
         accounts_str = ', '.join(summary["accounts"])
-        logger.info(
+        logger.debug(
             f"Facility '{facility}': {len(summary['accounts'])} accounts ({accounts_str}) | "
             f"Pending: {summary['total_pending']}, Preemptable: {summary['total_preemptable']}, "
             f"To kill: {summary['total_to_kill']}, At limit: {summary['accounts_at_limit']}"
@@ -3218,17 +3201,30 @@ def display_consolidated_preemptable_jobs(account_results: List[Dict]) -> None:
     # Sort jobs by priority (descending) then job_id
     all_jobs = sorted(all_jobs_dict.values(), key=lambda j: (-int(j["priority"]), j["job_id"]))
 
-    logger.info("")
-    logger.info("=" * 100)
-    logger.info("CURRENTLY RUNNING PREEMPTABLE JOBS (CONSOLIDATED)")
-    logger.info("=" * 100)
-    logger.info(f"Total preemptable jobs: {len(all_jobs)} | WILL BE KILLED: {len(jobs_to_kill_ids)} (★) | PRESERVED: {len(all_jobs) - len(jobs_to_kill_ids)} (○)")
-    logger.info("")
+    # Single-line summary for daemon mode
+    logger.info(f"preemptable_jobs total={len(all_jobs)} to_kill={len(jobs_to_kill_ids)} preserved={len(all_jobs) - len(jobs_to_kill_ids)}")
+
+    # Log each job to be killed as a single line
+    for job in all_jobs:
+        if job["job_id"] in jobs_to_kill_ids:
+            parsed = parse_account(job["account"])
+            logger.info(f"job_to_kill job_id={job['job_id']} user={job['user']} account={job['account']} facility={parsed['facility']} priority={job['priority']} cpus={job.get('cpus', 0)} mem={job.get('mem', 'N/A')} gpus={job.get('gpus', 0)} nodes={len(job['nodes'])}")
+
+    # Detailed table output only in verbose mode
+    if VERBOSITY < 1:
+        return
+
+    logger.debug("")
+    logger.debug("=" * 100)
+    logger.debug("CURRENTLY RUNNING PREEMPTABLE JOBS (CONSOLIDATED)")
+    logger.debug("=" * 100)
+    logger.debug(f"Total preemptable jobs: {len(all_jobs)} | WILL BE KILLED: {len(jobs_to_kill_ids)} (★) | PRESERVED: {len(all_jobs) - len(jobs_to_kill_ids)} (○)")
+    logger.debug("")
 
     # Print header
     header = f"{'Status':<7} {'#':<4} {'Job ID':<14} {'User':<10} {'Partition':<15} {'Facility':<10} {'Repo':<12} {'Priority':<8} {'CPUs':<5} {'Mem':<8} {'GPUs':<5} {'Nodes':<5} {'Nodelist'}"
-    logger.info(header)
-    logger.info("-" * 160)
+    logger.debug(header)
+    logger.debug("-" * 160)
 
     for idx, job in enumerate(all_jobs, 1):
         parsed = parse_account(job["account"])
@@ -3257,14 +3253,7 @@ def display_consolidated_preemptable_jobs(account_results: List[Dict]) -> None:
             status = "○ KEEP"
 
         line = f"{status:<7} {idx:<4} {job['job_id']:<14} {job['user']:<10} {partition:<15} {facility:<10} {repo:<12} {job['priority']:<8} {cpus:<5} {mem:<8} {gpus:<5} {node_count:<5} {nodelist}"
-
-        # Use different log level for visual distinction
-        if job["job_id"] in jobs_to_kill_ids:
-            logger.warning(line)
-        else:
-            logger.info(line)
-
-    logger.info("")
+        logger.debug(line)
 
 
 def execute_account_terminations(
@@ -3289,34 +3278,19 @@ def execute_account_terminations(
     all_jobs_to_terminate = list(all_jobs_dict.values())
 
     if not all_jobs_to_terminate:
-        logger.warning("No jobs selected for termination across any account.")
+        logger.info("termination_result action=none reason=no_jobs_selected")
         return
 
     if dry_run:
-        logger.warning("")
-        logger.warning("=" * 100)
-        logger.warning("DRY-RUN MODE: Would cancel jobs across all accounts:")
-        logger.warning("=" * 100)
-        logger.warning("")
+        # Single-line summary for daemon mode
+        logger.info(f"dry_run action=would_cancel jobs={len(all_jobs_to_terminate)} accounts={len(account_results)}")
 
-        for result in account_results:
-            account = result["account"]
-            jobs_to_terminate = result["jobs_to_terminate"]
-
-            if not jobs_to_terminate:
-                continue
-
-        logger.warning(
-            f"Total: Would kill {len(all_jobs_to_terminate)} job(s) across {len(account_results)} account(s). "
-            f"Run without --dry-run to actually cancel these jobs."
-        )
+        # Log each job that would be killed
+        for job in all_jobs_to_terminate:
+            facility = get_facility_from_account(job["account"])
+            partition = job.get("partition", "N/A")
+            logger.info(f"dry_run_job job_id={job['job_id']} user={job['user']} account={job['account']} facility={facility} partition={partition} priority={job['priority']} nodes={len(job['nodes'])}")
     else:
-        logger.info("")
-        logger.info("=" * 100)
-        logger.info("Proceeding to cancel preemptable jobs across all accounts...")
-        logger.info("=" * 100)
-        logger.info("")
-
         success_count = 0
         fail_count = 0
 
@@ -3327,33 +3301,20 @@ def execute_account_terminations(
             if not jobs_to_terminate:
                 continue
 
-            logger.info(f"\nProcessing account: {account}")
-            logger.info("-" * 100)
+            logger.debug(f"Processing account: {account}")
 
             for idx, job in enumerate(jobs_to_terminate, 1):
                 facility = get_facility_from_account(job["account"])
                 partition = job.get("partition", "N/A")
 
                 if kill_job(job["job_id"]):
-                    logger.success(
-                        f"[{idx}/{len(jobs_to_terminate)}] ✓ Canceled job {job['job_id']}: "
-                        f"user={job['user']}, partition={partition} (facility={facility}), "
-                        f"priority={job['priority']}, nodes={len(job['nodes'])}"
-                    )
+                    logger.info(f"job_canceled job_id={job['job_id']} user={job['user']} account={job['account']} facility={facility} partition={partition} priority={job['priority']} nodes={len(job['nodes'])}")
                     success_count += 1
                 else:
-                    logger.error(
-                        f"[{idx}/{len(jobs_to_terminate)}] ✗ Failed to cancel job {job['job_id']}: "
-                        f"user={job['user']}, partition={partition} (facility={facility}), "
-                        f"priority={job['priority']}, nodes={len(job['nodes'])}"
-                    )
+                    logger.error(f"job_cancel_failed job_id={job['job_id']} user={job['user']} account={job['account']} facility={facility} partition={partition} priority={job['priority']} nodes={len(job['nodes'])}")
                     fail_count += 1
-        logger.info("")
-        logger.info("=" * 100)
-        logger.success(
-            f"FINAL SUMMARY: {success_count} job(s) canceled successfully, {fail_count} failed"
-        )
-        logger.info("=" * 100)
+
+        logger.info(f"termination_result success={success_count} failed={fail_count} total={success_count + fail_count}")
 
 
 def filter_pending_jobs_by_account_capacity(
@@ -3368,11 +3329,7 @@ def filter_pending_jobs_by_account_capacity(
     Returns:
         Dictionary mapping account names to lists of pending jobs that have available account capacity
     """
-    logger.info("")
-    logger.info("=" * 100)
-    logger.info("CHECKING ACCOUNT CAPACITY FOR PENDING JOBS")
-    logger.info("=" * 100)
-    logger.info("Verifying pending jobs' accounts have capacity to run if resources were freed...")
+    logger.debug("Checking account capacity for pending jobs...")
 
     jobs_with_capacity_by_account = {}
     jobs_at_limit = []
@@ -3462,7 +3419,7 @@ def filter_pending_jobs_by_account_capacity(
         # Count total jobs including job arrays
         total_job_count = sum(parse_job_array_count(job['job_id']) for job in all_pending_jobs)
         title = f"PENDING JOBS CAPACITY CHECK ({total_job_count} total jobs, {len(all_pending_jobs)} entries)"
-        display_table(title, columns, rows, log_level="info", separator_width=130, separator_char="-")
+        display_table(title, columns, rows, log_level="debug", separator_width=130, separator_char="-")
 
     # Report summary - count job arrays properly
     total_jobs_with_capacity = sum(
@@ -3472,23 +3429,14 @@ def filter_pending_jobs_by_account_capacity(
     )
     total_jobs_at_limit = sum(parse_job_array_count(job['job_id']) for job in jobs_at_limit)
 
-    if jobs_at_limit:
-        logger.warning(f"✗ {total_jobs_at_limit} job(s) across {len(pending_jobs_by_account) - len(jobs_with_capacity_by_account)} account(s) are at account limits - cannot run even if preemptable jobs are killed. Excluding from termination planning.")
+    # Single-line summary for daemon mode
+    logger.info(f"capacity_check total_accounts={len(pending_jobs_by_account)} accounts_with_capacity={len(jobs_with_capacity_by_account)} jobs_with_capacity={total_jobs_with_capacity} jobs_at_limit={total_jobs_at_limit}")
 
-    if jobs_with_capacity_by_account:
-        logger.info(f"✓ {total_jobs_with_capacity} job(s) across {len(jobs_with_capacity_by_account)} account(s) have capacity available")
-        logger.info("  Proceeding with termination planning for these jobs...")
-    else:
-        logger.warning("")
-        logger.warning("=" * 100)
-        logger.warning("NO PENDING JOBS WITH AVAILABLE ACCOUNT CAPACITY")
-        logger.warning("=" * 100)
-        logger.warning(
-            "All pending jobs are at their account limits. Killing preemptable jobs "
-            "will not allow these jobs to run."
-        )
-        logger.warning("No action will be taken.")
-        logger.warning("=" * 100)
+    if jobs_at_limit:
+        logger.debug(f"jobs_at_limit count={total_jobs_at_limit} accounts={len(pending_jobs_by_account) - len(jobs_with_capacity_by_account)} reason=account_limits_exceeded")
+
+    if not jobs_with_capacity_by_account:
+        logger.info("no_actionable_jobs reason=all_pending_jobs_at_account_limits")
 
     return jobs_with_capacity_by_account
 
@@ -3521,8 +3469,8 @@ def get_nodes_for_pending_jobs(pending_jobs_by_account: Dict[str, List[Dict[str,
     account_nodes = get_nodes_by_account(accounts, pending_partitions_by_facility)
 
     if not account_nodes:
-        logger.warning(
-            "No nodes currently in use by facilities/accounts for pending jobs."
+        logger.info(
+            "no_nodes_in_use reason=no_running_jobs_for_pending_accounts"
         )
         return None
 
@@ -3569,12 +3517,10 @@ def get_and_filter_preemptable_jobs(
 
     preemptable_jobs = get_preemptable_jobs_on_nodes(all_nodes)
     if not preemptable_jobs:
-        logger.warning("No preemptable jobs found on these nodes.")
+        logger.info("no_preemptable_jobs reason=none_on_target_nodes")
         return None
 
-    logger.info(
-        f"Found {len(preemptable_jobs)} preemptable job(s) running on nodes that could be running pending jobs."
-    )
+    logger.info(f"preemptable_jobs_on_nodes count={len(preemptable_jobs)} nodes={len(all_nodes)}")
 
     # Filter by partition - collect partitions from all pending jobs
     pending_partitions = set()
@@ -3589,13 +3535,11 @@ def get_and_filter_preemptable_jobs(
     if len(preemptable_jobs) < preemptable_jobs_before_filter:
         filtered_out = preemptable_jobs_before_filter - len(preemptable_jobs)
         if filtered_out > 0:
-            logger.info(
-                f"Filtered out {filtered_out} job(s) on different partitions (not relevant to pending jobs)"
-            )
+            logger.debug(f"Filtered out {filtered_out} job(s) on different partitions")
 
     if not preemptable_jobs:
-        logger.warning(
-            "No preemptable jobs found on nodes of the same facility as pending jobs."
+        logger.info(
+            "no_preemptable_jobs reason=none_on_same_partition_as_pending"
         )
         return None
 
@@ -3621,10 +3565,7 @@ def process_account(
     Returns:
         Dictionary with account analysis results and jobs to terminate
     """
-    logger.info("")
-    logger.info("-" * 100)
-    logger.info(f"PROCESSING ACCOUNT: {account} | Pending jobs: {len(pending_jobs)}")
-    logger.info("-" * 100)
+    logger.debug(f"Processing account: {account} with {len(pending_jobs)} pending jobs")
 
     # Get account limits
     account_limits = get_account_limits(account)
@@ -3643,7 +3584,7 @@ def process_account(
     # Get current account usage
     account_usage = get_account_usage(account)
     if not account_usage:
-        logger.info(f"No current usage for account: {account}")
+        logger.debug(f"No current usage for account: {account}")
         account_usage = {
             "account": account,
             "total_jobs": 0,
@@ -3657,11 +3598,11 @@ def process_account(
 
     # Consider all preemptable jobs from any facility/account
     account_preemptable = preemptable_jobs
-    logger.info(f"→ Total preemptable jobs available (all facilities/accounts): {len(account_preemptable)}")
+    logger.debug(f"Total preemptable jobs available: {len(account_preemptable)}")
 
     if not account_preemptable:
-        logger.warning(
-            f"No preemptable jobs found - cannot free resources"
+        logger.debug(
+            f"no_preemptable_jobs account={account} reason=none_available"
         )
         return {
             "account": account,
@@ -3674,10 +3615,9 @@ def process_account(
         }
 
     # Display account limits and usage
-    logger.info("")
     parsed_limits = account_limits.get("parsed_limits", {})
-    logger.info(f"Account Limits: Nodes={parsed_limits.get('nodes', 0)}, CPUs={parsed_limits.get('cpus', 0)}, Mem={parsed_limits.get('mem_gb', 0):.1f}GB, GPUs={parsed_limits.get('gpus', 0)}")
-    logger.info(f"Current Usage: Nodes={account_usage['total_nodes']}, CPUs={account_usage['total_cpus']}, Mem={account_usage['total_mem_gb']:.1f}GB, GPUs={account_usage['total_gpus']}")
+    logger.debug(f"Account Limits: Nodes={parsed_limits.get('nodes', 0)}, CPUs={parsed_limits.get('cpus', 0)}, Mem={parsed_limits.get('mem_gb', 0):.1f}GB, GPUs={parsed_limits.get('gpus', 0)}")
+    logger.debug(f"Current Usage: Nodes={account_usage['total_nodes']}, CPUs={account_usage['total_cpus']}, Mem={account_usage['total_mem_gb']:.1f}GB, GPUs={account_usage['total_gpus']}")
 
     # Check if account is at or over limit
     at_limit = False
@@ -3696,9 +3636,9 @@ def process_account(
         limit_type = "gpus"
 
     if at_limit:
-        logger.info(f"Account is at or over limit for: {limit_type}")
+        logger.debug(f"Account is at or over limit for: {limit_type}")
     else:
-        logger.info("Account is within limits")
+        logger.debug("Account is within limits")
 
     # Sort preemptable jobs by priority (lowest priority first)
     sorted_jobs = sort_jobs_by_priority(account_preemptable)
@@ -3716,10 +3656,10 @@ def process_account(
         partition_preemptable = preemptable_by_partition.get(partition, [])
 
         if not partition_preemptable:
-            logger.info(f"  Partition '{partition}': No preemptable jobs available")
+            logger.debug(f"  Partition '{partition}': No preemptable jobs available")
             continue
 
-        logger.info(f"  Partition '{partition}': {len(partition_pending)} pending, {len(partition_preemptable)} preemptable")
+        logger.debug(f"  Partition '{partition}': {len(partition_pending)} pending, {len(partition_preemptable)} preemptable")
 
         # Calculate resource requirements for this partition
         analysis = calculate_minimum_jobs_needed(
@@ -3758,7 +3698,10 @@ def process_account(
             nodes = sorted(nodes_by_partition[partition])
             accounts = sorted(accounts_by_partition[partition])
             partition_summaries.append(f"{partition}: {', '.join(nodes)} ({', '.join(accounts)})")
-        logger.info(f"Nodes being considered ({len(account_nodes)} total): {' | '.join(partition_summaries)}")
+        logger.debug(f"Nodes being considered ({len(account_nodes)} total): {' | '.join(partition_summaries)}")
+
+    # Single-line summary for daemon mode
+    logger.info(f"process_account account={account} pending={len(pending_jobs)} preemptable={len(account_preemptable)} to_terminate={len(all_jobs_to_terminate)} at_limit={at_limit} limit_type={limit_type or 'none'}")
 
     return {
         "account": account,
@@ -3791,12 +3734,8 @@ def process_accounts(
     Returns:
         List of account results
     """
-    logger.info("")
-    logger.info("=" * 100)
-    logger.info("ACCOUNT-BASED PROCESSING")
-    logger.info("=" * 100)
     accounts = sorted(pending_jobs_by_account.keys())
-    logger.info(f"Processing {len(accounts)} account(s) independently based on limits and usage, considering partition constraints: {', '.join(accounts)}")
+    logger.info(f"account_processing accounts={len(accounts)} account_list={','.join(accounts)}")
 
     # Process each account independently
     account_results = []
@@ -3816,8 +3755,7 @@ def process_accounts(
         if result["analysis"]:
             for partition, analysis in result["analysis"].items():
                 if analysis:
-                    logger.info(f"Resource analysis for partition '{partition}':")
-                    display_resource_analysis(analysis)
+                    display_resource_analysis(analysis, partition=partition)
 
     return account_results
 
@@ -3848,21 +3786,29 @@ def main(dry_run: bool, verbose: int):
     """
     setup_logger(verbose)
 
+    start_time = time.time()
+    logger.info("slurm_whacker_start dry_run={} verbosity={}".format(dry_run, verbose))
+
     # Log nodelist expansion method
     if not HAS_HOSTLIST:
-        logger.info(
-            "Using scontrol for nodelist expansion (consider installing 'python-hostlist' for better performance)"
-        )
+        logger.debug("Using scontrol for nodelist expansion (consider installing 'python-hostlist' for better performance)")
 
     # Step 1: Get pending jobs with AssocGrpNodeLimit (organized by account)
     pending_jobs_by_account = get_pending_jobs_with_assocgrpnodelimit()
     if not pending_jobs_by_account:
-        logger.success("No pending non-preemptable jobs with AssocGrpNodeLimit found.")
+        elapsed = time.time() - start_time
+        logger.info(f"slurm_whacker_complete status=no_pending_jobs elapsed_sec={elapsed:.2f}")
         return
+
+    # Count total pending jobs for logging
+    total_pending = sum(len(jobs) for jobs in pending_jobs_by_account.values())
+    logger.info(f"pending_jobs_found accounts={len(pending_jobs_by_account)} total_jobs={total_pending}")
 
     # Step 2: Filter pending jobs by account capacity
     pending_jobs_by_account = filter_pending_jobs_by_account_capacity(pending_jobs_by_account)
     if not pending_jobs_by_account:
+        elapsed = time.time() - start_time
+        logger.info(f"slurm_whacker_complete status=no_actionable_jobs elapsed_sec={elapsed:.2f}")
         return
 
     # Step 3: Display pending jobs summary by facility
@@ -3880,6 +3826,8 @@ def main(dry_run: bool, verbose: int):
     # Step 5: Get and filter preemptable jobs
     preemptable_jobs = get_and_filter_preemptable_jobs(account_nodes, pending_jobs_by_account)
     if not preemptable_jobs:
+        elapsed = time.time() - start_time
+        logger.info(f"slurm_whacker_complete status=no_preemptable_jobs elapsed_sec={elapsed:.2f}")
         return
 
     # Step 6: Get node memory information
@@ -3902,6 +3850,9 @@ def main(dry_run: bool, verbose: int):
 
     # Step 11: Execute termination (or dry-run) for all accounts
     execute_account_terminations(account_results, dry_run)
+
+    elapsed = time.time() - start_time
+    logger.info(f"slurm_whacker_complete status=finished elapsed_sec={elapsed:.2f}")
 
 
 if __name__ == "__main__":
