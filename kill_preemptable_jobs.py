@@ -30,14 +30,26 @@ except ImportError:
 VERBOSITY = 0
 
 
+def verbose_log(message: str) -> None:
+    """
+    Log a message at DEBUG level for verbose/detailed output.
+
+    This is used for tables, detailed summaries, and other verbose content
+    that should only appear when running with -v or -vv flags.
+
+    This should only be called after checking VERBOSITY >= 1.
+    """
+    logger.debug(message)
+
+
 def setup_logger(verbosity: int = 0):
     """
     Configure loguru logger based on verbosity level.
 
     Args:
-        verbosity: 0 = minimal single-line output (daemon mode)
-                   1 = info + summary tables
-                   2 = debug level with all details
+        verbosity: 0 = minimal single-line output (daemon mode, INFO level only)
+                   1 = verbose output with tables (DEBUG level enabled)
+                   2 = maximum verbosity (DEBUG level, same as 1)
 
     Colors are automatically enabled when running in an interactive terminal,
     regardless of verbosity level. When output is piped or redirected, colors
@@ -50,9 +62,8 @@ def setup_logger(verbosity: int = 0):
 
     # Set log level based on verbosity
     # 0: INFO level, minimal output for daemon/production parsing
-    # 1: INFO level with tables
-    # 2: DEBUG level (shows all debug messages)
-    log_level = "DEBUG" if verbosity >= 2 else "INFO"
+    # 1+: DEBUG level, enables verbose tables and detailed output
+    log_level = "DEBUG" if verbosity >= 1 else "INFO"
 
     # Auto-detect if we're running in an interactive terminal
     # Colors are enabled if stderr is a TTY (interactive terminal)
@@ -60,11 +71,32 @@ def setup_logger(verbosity: int = 0):
     # output when running as a daemon or piping to files/other commands
     is_interactive = sys.stderr.isatty()
 
-    # Use structured format suitable for log parsing in daemon mode
-    # Format: timestamp | level | message
+    if is_interactive:
+        # Customize log level colors for better visual distinction
+        # DEBUG: dim/grey so verbose output is clearly secondary
+        # INFO: green for primary operational logs
+        # WARNING: yellow for attention-needed items
+        # ERROR: red for errors
+        logger.level("DEBUG", color="<dim><white>")
+        logger.level("INFO", color="<white>")
+        logger.level("WARNING", color="<yellow>")
+        logger.level("ERROR", color="<red>")
+        logger.level("CRITICAL", color="<bold><red>")
+
+        # Colorized format with level-specific colors
+        # The <level> tag applies the level's color to enclosed text
+        log_format = (
+            "<dim>{time:YYYY-MM-DDTHH:mm:ssZ}</dim> | "
+            "<level>{level: <8}</level> | "
+            "<level>{message}</level>"
+        )
+    else:
+        # Plain format for daemon/log parsing (no color tags)
+        log_format = "{time:YYYY-MM-DDTHH:mm:ssZ} | {level: <8} | {message}"
+
     logger.add(
         sys.stderr,
-        format="{time:YYYY-MM-DDTHH:mm:ssZ} | {level: <8} | {message}",
+        format=log_format,
         level=log_level,
         colorize=is_interactive,
     )
@@ -274,13 +306,13 @@ def display_table(
         separator_width: Width of separator lines (calculated from columns if None)
         separator_char: Character to use for title separators ('=' for major steps, '-' for sub-steps)
     """
-    # Tables are always debug level in daemon mode (verbosity 0)
-    # Only show tables at requested level if verbosity >= 1
+    # Tables are only shown when verbosity >= 1 (DEBUG level enabled)
+    # At verbosity 0 (daemon mode), skip tables entirely
     if VERBOSITY < 1:
         return
 
-    # Get the appropriate logger method
-    log_func = getattr(logger, log_level)
+    # All table output goes to DEBUG level
+    log_func = logger.debug
 
     # Calculate separator width if not provided
     if separator_width is None:
@@ -1867,10 +1899,10 @@ def display_node_job_statistics(node_stats: Dict[str, Dict]) -> None:
     if VERBOSITY < 1:
         return
 
-    logger.debug("")
-    logger.debug("=" * 150)
-    logger.debug("PER-NODE JOB STATISTICS")
-    logger.debug("=" * 150)
+    verbose_log("")
+    verbose_log("=" * 150)
+    verbose_log("PER-NODE JOB STATISTICS")
+    verbose_log("=" * 150)
 
     # Group nodes by partition
     nodes_by_partition = defaultdict(list)
@@ -1881,7 +1913,7 @@ def display_node_job_statistics(node_stats: Dict[str, Dict]) -> None:
     # Display per partition
     for partition in sorted(nodes_by_partition.keys()):
         nodes_list = nodes_by_partition[partition]
-        logger.debug(f"Partition: {partition} ({len(nodes_list)} nodes)")
+        verbose_log(f"Partition: {partition} ({len(nodes_list)} nodes)")
 
         # Prepare rows for table
         rows = []
@@ -2427,24 +2459,14 @@ def display_pending_jobs_summary(pending_jobs: List[Dict]) -> None:
         total_mem_gb += mem_gb * job_count
         total_gpus += gpus * job_count
 
-    # Single-line summary for info level
-    unique_facilities = set()
-    unique_users = set()
-    for job in pending_jobs:
-        parsed = parse_account(job["account"])
-        unique_facilities.add(parsed["facility"])
-        unique_users.add(job["user"])
-
-    logger.info(f"pending_jobs_summary jobs={total_jobs} facilities={len(unique_facilities)} users={len(unique_users)} cpus={total_cpus} mem_gb={total_mem_gb:.1f} gpus={total_gpus}")
-
     # Detailed table only in verbose mode
     if VERBOSITY < 1:
         return
 
-    logger.debug("")
-    logger.debug("=" * 100)
-    logger.debug("PENDING JOBS SUMMARY")
-    logger.debug("=" * 100)
+    verbose_log("")
+    verbose_log("=" * 100)
+    verbose_log("PENDING JOBS SUMMARY")
+    verbose_log("=" * 100)
 
     # Display single consolidated table
     # Sort entries by facility, then repo, then user
@@ -2485,13 +2507,17 @@ def display_pending_jobs_summary(pending_jobs: List[Dict]) -> None:
     display_table("", columns, rows, log_level="debug", separator_width=100)
 
 
-def display_resource_analysis(analysis: Dict, partition: str = "unknown") -> None:
+def display_resource_analysis(analysis: Dict, partition: str = "unknown", account: str = "unknown") -> None:
     """Display resource requirements analysis results.
 
     Args:
         analysis: Analysis results dictionary from calculate_minimum_jobs_needed
         partition: Name of the partition being analyzed
+        account: Account being analyzed (used to extract facility)
     """
+    # Extract facility from account
+    parsed = parse_account(account)
+    facility = parsed["facility"] if parsed["facility"] else "unknown"
     total_mem_freed = analysis["cumulative_mem_at_min"] + analysis["free_mem_available"]
 
     # Build status indicators
@@ -2501,7 +2527,7 @@ def display_resource_analysis(analysis: Dict, partition: str = "unknown") -> Non
 
     # Single-line summary for info level
     logger.info(
-        f"resource_analysis partition={partition} min_jobs_to_kill={analysis['min_jobs_needed']} "
+        f"resource_analysis facility={facility} partition={partition} min_jobs_to_kill={analysis['min_jobs_needed']} "
         f"cpus_freed={analysis['cumulative_cpus_at_min']:.0f}/{analysis['total_cpus_needed']:.0f} "
         f"mem_freed_gb={total_mem_freed:.1f}/{analysis['total_mem_needed']:.1f} "
         f"gpus_freed={analysis['cumulative_gpus_at_min']}/{analysis['total_gpus_needed']} "
@@ -2532,7 +2558,7 @@ def display_resource_analysis(analysis: Dict, partition: str = "unknown") -> Non
                 f"gpus={analysis['total_gpus_needed']}_needed/{analysis['cumulative_gpus_at_min']}_available"
             )
 
-        logger.debug(f"insufficient_resources partition={partition} {' '.join(issues)}")
+        logger.debug(f"insufficient_resources facility={facility} partition={partition} {' '.join(issues)}")
 
 
 def select_jobs_to_terminate(sorted_jobs: List[Dict], analysis: Dict, node_mem_info: Optional[Dict[str, Dict[str, float]]] = None) -> List[Dict]:
@@ -2735,14 +2761,14 @@ def display_all_jobs_with_status(
     if VERBOSITY < 1:
         return
 
-    logger.debug("=" * 70)
-    logger.debug("ALL TERMINATABLE JOBS (Sorted by Priority)")
-    logger.debug("=" * 70)
+    verbose_log("=" * 70)
+    verbose_log("ALL TERMINATABLE JOBS (Sorted by Priority)")
+    verbose_log("=" * 70)
 
     # Print header
     header = f"{'Status':<7} {'#':<4} {'Job ID':<14} {'User':<10} {'Account':<30} {'Facility':<10} {'Repo':<12} {'Priority':<8} {'CPUs':<5} {'Mem':<8} {'GPUs':<5} {'Partition':<10} {'Nodes':<5} {'Nodelist'}"
-    logger.debug(header)
-    logger.debug("-" * 170)
+    verbose_log(header)
+    verbose_log("-" * 170)
 
     # Create a set of job IDs that will be killed for fast lookup
     jobs_to_kill_ids = {job["job_id"] for job in jobs_to_terminate}
@@ -2779,9 +2805,9 @@ def display_all_jobs_with_status(
             partition_name = partition_name[:7] + "..."
 
         line = f"{status:<7} {idx:<4} {job['job_id']:<14} {job['user']:<10} {account:<30} {facility:<10} {repo:<12} {job['priority']:<8} {cpus:<5} {mem:<8} {gpus:<5} {partition_name:<10} {node_count:<5} {nodelist}"
-        logger.debug(line)
+        verbose_log(line)
 
-    logger.debug("")
+    verbose_log("")
 
 
 def execute_job_termination(
@@ -3082,22 +3108,22 @@ def display_facility_node_analysis(facility: str, distribution: Dict[str, Any]) 
         return
 
     if fragmentation > 0.3:
-        logger.debug(f"High fragmentation detected for {facility} - multiple accounts sharing many nodes")
+        verbose_log(f"High fragmentation detected for {facility} - multiple accounts sharing many nodes")
     elif fragmentation > 0.1:
-        logger.debug(f"Moderate fragmentation for {facility} - some node sharing across accounts")
+        verbose_log(f"Moderate fragmentation for {facility} - some node sharing across accounts")
     else:
-        logger.debug(f"Low fragmentation for {facility} - good account-to-node consolidation")
+        verbose_log(f"Low fragmentation for {facility} - good account-to-node consolidation")
 
     # Show details of multi-account nodes
     if distribution["multi_account_nodes"]:
-        logger.debug("Nodes with multiple accounts (consolidation opportunities):")
+        verbose_log("Nodes with multiple accounts (consolidation opportunities):")
         for node, accounts in sorted(distribution["multi_account_nodes"][:10]):  # Show first 10
             accounts_str = ", ".join(sorted(accounts))
             job_count = len(distribution["node_to_jobs"][node])
-            logger.debug(f"  {node}: {len(accounts)} accounts ({accounts_str}), {job_count} jobs")
+            verbose_log(f"  {node}: {len(accounts)} accounts ({accounts_str}), {job_count} jobs")
 
         if len(distribution["multi_account_nodes"]) > 10:
-            logger.debug(f"  ... and {len(distribution['multi_account_nodes']) - 10} more nodes")
+            verbose_log(f"  ... and {len(distribution['multi_account_nodes']) - 10} more nodes")
 
 
 def display_summary(account_results: List[Dict]) -> None:
@@ -3154,17 +3180,17 @@ def display_summary(account_results: List[Dict]) -> None:
     if VERBOSITY < 1:
         return
 
-    logger.debug("")
-    logger.debug("=" * 100)
-    logger.debug("SUMMARY")
-    logger.debug("=" * 100)
-    logger.debug(f"Overall: Accounts: {len(account_results)}, Pending: {total_pending}, Preemptable: {total_preemptable}, To terminate: {total_to_kill}")
-    logger.debug(f"Facilities: {len(facility_summary)}, Accounts with kills: {accounts_with_kills}/{len(account_results)}, Accounts at limit: {accounts_at_limit}/{len(account_results)}")
+    verbose_log("")
+    verbose_log("=" * 100)
+    verbose_log("SUMMARY")
+    verbose_log("=" * 100)
+    verbose_log(f"Overall: Accounts: {len(account_results)}, Pending: {total_pending}, Preemptable: {total_preemptable}, To terminate: {total_to_kill}")
+    verbose_log(f"Facilities: {len(facility_summary)}, Accounts with kills: {accounts_with_kills}/{len(account_results)}, Accounts at limit: {accounts_at_limit}/{len(account_results)}")
 
     for facility in sorted(facility_summary.keys()):
         summary = facility_summary[facility]
         accounts_str = ', '.join(summary["accounts"])
-        logger.debug(
+        verbose_log(
             f"Facility '{facility}': {len(summary['accounts'])} accounts ({accounts_str}) | "
             f"Pending: {summary['total_pending']}, Preemptable: {summary['total_preemptable']}, "
             f"To kill: {summary['total_to_kill']}, At limit: {summary['accounts_at_limit']}"
@@ -3204,27 +3230,21 @@ def display_consolidated_preemptable_jobs(account_results: List[Dict]) -> None:
     # Single-line summary for daemon mode
     logger.info(f"preemptable_jobs total={len(all_jobs)} to_kill={len(jobs_to_kill_ids)} preserved={len(all_jobs) - len(jobs_to_kill_ids)}")
 
-    # Log each job to be killed as a single line
-    for job in all_jobs:
-        if job["job_id"] in jobs_to_kill_ids:
-            parsed = parse_account(job["account"])
-            logger.info(f"job_to_kill job_id={job['job_id']} user={job['user']} account={job['account']} facility={parsed['facility']} priority={job['priority']} cpus={job.get('cpus', 0)} mem={job.get('mem', 'N/A')} gpus={job.get('gpus', 0)} nodes={len(job['nodes'])}")
-
     # Detailed table output only in verbose mode
     if VERBOSITY < 1:
         return
 
-    logger.debug("")
-    logger.debug("=" * 100)
-    logger.debug("CURRENTLY RUNNING PREEMPTABLE JOBS (CONSOLIDATED)")
-    logger.debug("=" * 100)
-    logger.debug(f"Total preemptable jobs: {len(all_jobs)} | WILL BE KILLED: {len(jobs_to_kill_ids)} (★) | PRESERVED: {len(all_jobs) - len(jobs_to_kill_ids)} (○)")
-    logger.debug("")
+    verbose_log("")
+    verbose_log("=" * 100)
+    verbose_log("CURRENTLY RUNNING PREEMPTABLE JOBS (CONSOLIDATED)")
+    verbose_log("=" * 100)
+    verbose_log(f"Total preemptable jobs: {len(all_jobs)} | WILL BE KILLED: {len(jobs_to_kill_ids)} (★) | PRESERVED: {len(all_jobs) - len(jobs_to_kill_ids)} (○)")
+    verbose_log("")
 
     # Print header
     header = f"{'Status':<7} {'#':<4} {'Job ID':<14} {'User':<10} {'Partition':<15} {'Facility':<10} {'Repo':<12} {'Priority':<8} {'CPUs':<5} {'Mem':<8} {'GPUs':<5} {'Nodes':<5} {'Nodelist'}"
-    logger.debug(header)
-    logger.debug("-" * 160)
+    verbose_log(header)
+    verbose_log("-" * 160)
 
     for idx, job in enumerate(all_jobs, 1):
         parsed = parse_account(job["account"])
@@ -3253,7 +3273,7 @@ def display_consolidated_preemptable_jobs(account_results: List[Dict]) -> None:
             status = "○ KEEP"
 
         line = f"{status:<7} {idx:<4} {job['job_id']:<14} {job['user']:<10} {partition:<15} {facility:<10} {repo:<12} {job['priority']:<8} {cpus:<5} {mem:<8} {gpus:<5} {node_count:<5} {nodelist}"
-        logger.debug(line)
+        verbose_log(line)
 
 
 def execute_account_terminations(
@@ -3281,40 +3301,32 @@ def execute_account_terminations(
         logger.info("termination_result action=none reason=no_jobs_selected")
         return
 
-    if dry_run:
-        # Single-line summary for daemon mode
-        logger.info(f"dry_run action=would_cancel jobs={len(all_jobs_to_terminate)} accounts={len(account_results)}")
+    # Log each job to be terminated with dry_run status
+    for job in all_jobs_to_terminate:
+        facility = get_facility_from_account(job["account"])
+        partition = job.get("partition", "N/A")
+        nodelist = job.get('nodelist', ','.join(job.get('nodes', [])))
+        logger.info(f"job_to_kill job_id={job['job_id']} user={job['user']} account={job['account']} facility={facility} partition={partition} priority={job['priority']} cpus={job.get('cpus', 0)} mem={job.get('mem', 'N/A')} gpus={job.get('gpus', 0)} node_count={len(job['nodes'])} nodelist={nodelist} dry_run={dry_run}")
 
-        # Log each job that would be killed
-        for job in all_jobs_to_terminate:
-            facility = get_facility_from_account(job["account"])
-            partition = job.get("partition", "N/A")
-            logger.info(f"dry_run_job job_id={job['job_id']} user={job['user']} account={job['account']} facility={facility} partition={partition} priority={job['priority']} nodes={len(job['nodes'])}")
+    if dry_run:
+        logger.info(f"termination_result dry_run=true would_cancel={len(all_jobs_to_terminate)}")
     else:
         success_count = 0
         fail_count = 0
 
-        for result in account_results:
-            account = result["account"]
-            jobs_to_terminate = result["jobs_to_terminate"]
+        for job in all_jobs_to_terminate:
+            facility = get_facility_from_account(job["account"])
+            partition = job.get("partition", "N/A")
+            nodelist = job.get('nodelist', ','.join(job.get('nodes', [])))
 
-            if not jobs_to_terminate:
-                continue
+            if kill_job(job["job_id"]):
+                logger.info(f"job_canceled job_id={job['job_id']} user={job['user']} account={job['account']} facility={facility} partition={partition} nodelist={nodelist}")
+                success_count += 1
+            else:
+                logger.error(f"job_cancel_failed job_id={job['job_id']} user={job['user']} account={job['account']} facility={facility} partition={partition} nodelist={nodelist}")
+                fail_count += 1
 
-            logger.debug(f"Processing account: {account}")
-
-            for idx, job in enumerate(jobs_to_terminate, 1):
-                facility = get_facility_from_account(job["account"])
-                partition = job.get("partition", "N/A")
-
-                if kill_job(job["job_id"]):
-                    logger.info(f"job_canceled job_id={job['job_id']} user={job['user']} account={job['account']} facility={facility} partition={partition} priority={job['priority']} nodes={len(job['nodes'])}")
-                    success_count += 1
-                else:
-                    logger.error(f"job_cancel_failed job_id={job['job_id']} user={job['user']} account={job['account']} facility={facility} partition={partition} priority={job['priority']} nodes={len(job['nodes'])}")
-                    fail_count += 1
-
-        logger.info(f"termination_result success={success_count} failed={fail_count} total={success_count + fail_count}")
+        logger.info(f"termination_result dry_run=false success={success_count} failed={fail_count} total={success_count + fail_count}")
 
 
 def filter_pending_jobs_by_account_capacity(
@@ -3429,8 +3441,50 @@ def filter_pending_jobs_by_account_capacity(
     )
     total_jobs_at_limit = sum(parse_job_array_count(job['job_id']) for job in jobs_at_limit)
 
-    # Single-line summary for daemon mode
-    logger.info(f"capacity_check total_accounts={len(pending_jobs_by_account)} accounts_with_capacity={len(jobs_with_capacity_by_account)} jobs_with_capacity={total_jobs_with_capacity} jobs_at_limit={total_jobs_at_limit}")
+    # Calculate resource totals for jobs with capacity
+    total_cpus = 0
+    total_mem_gb = 0.0
+    total_gpus = 0
+    unique_facilities = set()
+    unique_users = set()
+
+    for jobs in jobs_with_capacity_by_account.values():
+        for job in jobs:
+            job_count = parse_job_array_count(job.get("job_id", ""))
+            parsed = parse_account(job["account"])
+            unique_facilities.add(parsed["facility"])
+            unique_users.add(job["user"])
+
+            try:
+                cpus = int(job.get("cpus", 0))
+            except (ValueError, TypeError):
+                cpus = 0
+
+            try:
+                mem_str = job.get("mem", "0GB")
+                if isinstance(mem_str, str):
+                    if mem_str.endswith("GB"):
+                        mem_gb = float(mem_str[:-2])
+                    elif mem_str.endswith("MB"):
+                        mem_gb = float(mem_str[:-2]) / 1024.0
+                    else:
+                        mem_gb = 0.0
+                else:
+                    mem_gb = 0.0
+            except (ValueError, TypeError):
+                mem_gb = 0.0
+
+            try:
+                gpus = int(job.get("gpus", 0))
+            except (ValueError, TypeError):
+                gpus = 0
+
+            total_cpus += cpus * job_count
+            total_mem_gb += mem_gb * job_count
+            total_gpus += gpus * job_count
+
+    # Single consolidated line for daemon mode
+    logger.info(f"pending_jobs total_found={sum(len(jobs) for jobs in pending_jobs_by_account.values())} accounts={len(pending_jobs_by_account)} with_capacity={total_jobs_with_capacity} at_limit={total_jobs_at_limit} facilities={len(unique_facilities)} users={len(unique_users)} cpus={total_cpus} mem_gb={total_mem_gb:.1f} gpus={total_gpus}")
 
     if jobs_at_limit:
         logger.debug(f"jobs_at_limit count={total_jobs_at_limit} accounts={len(pending_jobs_by_account) - len(jobs_with_capacity_by_account)} reason=account_limits_exceeded")
@@ -3755,7 +3809,7 @@ def process_accounts(
         if result["analysis"]:
             for partition, analysis in result["analysis"].items():
                 if analysis:
-                    display_resource_analysis(analysis, partition=partition)
+                    display_resource_analysis(analysis, partition=partition, account=account)
 
     return account_results
 
@@ -3800,10 +3854,6 @@ def main(dry_run: bool, verbose: int):
         logger.info(f"slurm_whacker_complete status=no_pending_jobs elapsed_sec={elapsed:.2f}")
         return
 
-    # Count total pending jobs for logging
-    total_pending = sum(len(jobs) for jobs in pending_jobs_by_account.values())
-    logger.info(f"pending_jobs_found accounts={len(pending_jobs_by_account)} total_jobs={total_pending}")
-
     # Step 2: Filter pending jobs by account capacity
     pending_jobs_by_account = filter_pending_jobs_by_account_capacity(pending_jobs_by_account)
     if not pending_jobs_by_account:
@@ -3811,8 +3861,7 @@ def main(dry_run: bool, verbose: int):
         logger.info(f"slurm_whacker_complete status=no_actionable_jobs elapsed_sec={elapsed:.2f}")
         return
 
-    # Step 3: Display pending jobs summary by facility
-    # Flatten for display
+    # Step 3: Display pending jobs detailed table (verbose mode only)
     all_pending_jobs = []
     for jobs in pending_jobs_by_account.values():
         all_pending_jobs.extend(jobs)
