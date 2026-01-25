@@ -1020,12 +1020,15 @@ def get_pending_jobs_with_assocgrpnodelimit() -> Dict[str, List[Dict[str, str]]]
     return dict(pending_jobs_by_account)
 
 
-def get_nodes_by_account(accounts: Set[str]) -> Dict[str, Set[str]]:
+def get_nodes_by_account(accounts: Set[str], pending_partitions_by_facility: Optional[Dict[str, Set[str]]] = None) -> Dict[str, Set[str]]:
     """
     Get all nodes currently used by each account matching the same facility.
 
     Args:
         accounts: Set of account names to match by facility
+        pending_partitions_by_facility: Optional dict mapping facility names to sets of partitions
+                                        where that facility has pending jobs. If provided,
+                                        only nodes on matching partitions are included.
 
     Returns:
         Dictionary mapping account names to sets of node names
@@ -1038,7 +1041,8 @@ def get_nodes_by_account(accounts: Set[str]) -> Dict[str, Set[str]]:
         f"Querying nodes used by facilities: {', '.join(sorted(facilities))}..."
     )
 
-    cmd = ["squeue", "--states=RUNNING", "--format=%i|%a|%N", "--noheader"]
+    # Include partition in query so we can filter by it
+    cmd = ["squeue", "--states=RUNNING", "--format=%i|%a|%N|%P", "--noheader"]
 
     output = run_command(cmd)
     if not output:
@@ -1053,12 +1057,20 @@ def get_nodes_by_account(accounts: Set[str]) -> Dict[str, Set[str]]:
             continue
 
         parts = line.strip().split("|")
-        if len(parts) < 3:
+        if len(parts) < 4:
             continue
 
-        job_id, account, nodelist = parts
+        job_id, account, nodelist, partition = parts
 
         if account_matches_filter(account, accounts):
+            # If we have partition restrictions, only include nodes on partitions
+            # where this facility has pending jobs
+            if pending_partitions_by_facility:
+                facility = get_facility_from_account(account)
+                allowed_partitions = pending_partitions_by_facility.get(facility, set())
+                if partition not in allowed_partitions:
+                    continue
+
             matching_jobs.append((job_id, account, nodelist))
             unique_nodelists.add(nodelist)
 
@@ -3492,7 +3504,21 @@ def get_nodes_for_pending_jobs(pending_jobs_by_account: Dict[str, List[Dict[str,
         Dictionary mapping account names to sets of node names, or None if no nodes found
     """
     accounts = set(pending_jobs_by_account.keys())
-    account_nodes = get_nodes_by_account(accounts)
+
+    # Build mapping of facility -> partitions where that facility has pending jobs
+    # This ensures we only collect nodes on partitions where the facility could actually
+    # run its pending jobs (e.g., mli pending on ampere shouldn't cause milano nodes to be collected)
+    pending_partitions_by_facility: Dict[str, Set[str]] = defaultdict(set)
+    for account, jobs in pending_jobs_by_account.items():
+        facility = get_facility_from_account(account)
+        for job in jobs:
+            partition = job.get("partition")
+            if partition:
+                pending_partitions_by_facility[facility].add(partition)
+
+    logger.debug(f"Pending partitions by facility: {dict(pending_partitions_by_facility)}")
+
+    account_nodes = get_nodes_by_account(accounts, pending_partitions_by_facility)
 
     if not account_nodes:
         logger.warning(
