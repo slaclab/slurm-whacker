@@ -3501,9 +3501,9 @@ def filter_pending_jobs_by_account_capacity(
             avail = capacity_check["available"]
 
             # Format available resources
-            avail_cpus_str = "∞" if avail["cpus"] == "unlimited" else str(avail["cpus"])
-            avail_mem_str = "∞" if avail["mem_gb"] == "unlimited" else f"{avail['mem_gb']:.1f}GB"
-            avail_gpus_str = "∞" if avail["gpus"] == "unlimited" else str(avail["gpus"])
+            avail_cpus_str = "∞" if avail.get("cpus") == "unlimited" else str(avail.get("cpus", "N/A"))
+            avail_mem_str = "∞" if avail.get("mem_gb") == "unlimited" else (f"{avail['mem_gb']:.1f}GB" if "mem_gb" in avail else "N/A")
+            avail_gpus_str = "∞" if avail.get("gpus") == "unlimited" else str(avail.get("gpus", "N/A"))
 
             # Get job count for arrays
             job_count = parse_job_array_count(job['job_id'])
@@ -3515,9 +3515,9 @@ def filter_pending_jobs_by_account_capacity(
                 job['account'],
                 status,
                 blocked_by,
-                req['cpus'],
-                f"{req['mem_gb']:.1f}GB",
-                req['gpus'],
+                req.get('cpus', 'N/A'),
+                f"{req['mem_gb']:.1f}GB" if 'mem_gb' in req else 'N/A',
+                req.get('gpus', 'N/A'),
                 avail_cpus_str,
                 avail_mem_str,
                 avail_gpus_str,
