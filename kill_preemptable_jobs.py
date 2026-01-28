@@ -429,7 +429,7 @@ def get_account_limits(account: str) -> Optional[Dict[str, Any]]:
             break
 
     if not data_line:
-        logger.warning(f"No resource limits found for account: {account}")
+        logger.debug(f"No resource limits found for account: {account}")
         return None
 
     fields = data_line.split("|")
@@ -851,7 +851,52 @@ def check_account_capacity(
 def get_facility_from_account(account: str) -> str:
     """Extract facility name from account string."""
     parsed = parse_account(account)
-    return parsed["facility"]
+    facility = parsed["facility"]
+    # Facility should never be None in practice, but handle for type safety
+    return facility if facility else account
+
+
+def is_facility_paused(account: str) -> tuple[bool, Optional[str]]:
+    """
+    Check if a facility is paused by examining the parent account's GrpNodes.
+
+    When a facility overruns external limits, we pause the queue by setting
+    GrpNodes=0 on the parent account <facility>:_regular_@<partition>.
+
+    Args:
+        account: Account string (e.g., "fpd:g4sim@milano")
+
+    Returns:
+        Tuple of (is_paused: bool, reason: Optional[str])
+        - is_paused: True if the facility is paused (GrpNodes=0 on parent account)
+        - reason: Explanation string if paused, None otherwise
+    """
+    parsed = parse_account(account)
+    facility = parsed["facility"]
+    cluster = parsed["cluster"]
+
+    # Construct parent account name: <facility>:_regular_@<partition>
+    if cluster:
+        parent_account = f"{facility}:_regular_@{cluster}"
+    else:
+        parent_account = f"{facility}:_regular_"
+
+    # Get parent account limits
+    parent_limits = get_account_limits(parent_account)
+
+    if parent_limits is None:
+        # Parent account doesn't exist or no limits found - not paused
+        trace_log(f"No parent account found for {account} (tried {parent_account})")
+        return (False, None)
+
+    # Check if GrpNodes is set to 0 (facility paused)
+    grp_nodes = parent_limits.get("grp_nodes", 0)
+
+    if grp_nodes == 0:
+        reason = f"Facility '{facility}' is paused (parent account '{parent_account}' has GrpNodes=0)"
+        return (True, reason)
+
+    return (False, None)
 
 
 def account_matches_filter(account: str, filter_accounts: Set[str]) -> bool:
@@ -3379,9 +3424,40 @@ def filter_pending_jobs_by_account_capacity(
     account_capacity_cache = {}
     # Separate dict to store capacity checks for all jobs
     job_capacity_checks = {}
+    # Track paused facilities
+    paused_facilities = {}
+    jobs_in_paused_facilities = []
 
-    # First pass: check capacity for each account and classify jobs
+    # First pass: check if facilities are paused, then check capacity for each account
     for account, jobs in pending_jobs_by_account.items():
+        # Check if the facility is paused (GrpNodes=0 on parent account)
+        facility = get_facility_from_account(account)
+
+        # Check facility pause status (cached per facility)
+        if facility not in paused_facilities:
+            is_paused, pause_reason = is_facility_paused(account)
+            paused_facilities[facility] = (is_paused, pause_reason)
+
+        is_paused, pause_reason = paused_facilities[facility]
+
+        if is_paused:
+            # Skip all jobs from paused facilities
+            logger.info(f"Skipping account {account}: {pause_reason}")
+            for job in jobs:
+                jobs_in_paused_facilities.append(job)
+                # Create a special capacity check result for paused facilities
+                job_capacity_checks[job["job_id"]] = {
+                    "has_capacity": False,
+                    "limits": None,
+                    "usage": None,
+                    "available": {},
+                    "required": {},
+                    "blocking_resources": ["facility_paused"],
+                    "reason": pause_reason,
+                }
+            continue
+
+        # Facility not paused - proceed with normal capacity check
         # Check capacity once per account using the first job as representative
         if jobs:
             capacity_check = check_account_capacity(account, jobs[0])
@@ -3399,8 +3475,11 @@ def filter_pending_jobs_by_account_capacity(
                     job_capacity_checks[job["job_id"]] = capacity_check
 
     # Prepare comprehensive table showing all pending jobs with their capacity status
+    # Collect all jobs from all three categories (avoiding duplicates since they're mutually exclusive)
     all_pending_jobs = []
-    for account, jobs in pending_jobs_by_account.items():
+    all_pending_jobs.extend(jobs_at_limit)
+    all_pending_jobs.extend(jobs_in_paused_facilities)
+    for jobs in jobs_with_capacity_by_account.values():
         all_pending_jobs.extend(jobs)
 
     if all_pending_jobs:
@@ -3411,6 +3490,9 @@ def filter_pending_jobs_by_account_capacity(
             if capacity_check["has_capacity"]:
                 status = "✓ OK"
                 blocked_by = "-"
+            elif "facility_paused" in capacity_check["blocking_resources"]:
+                status = "✗ PAUSED"
+                blocked_by = "facility paused"
             else:
                 status = "✗ AT LIMIT"
                 blocked_by = ", ".join(capacity_check["blocking_resources"])
@@ -3469,6 +3551,7 @@ def filter_pending_jobs_by_account_capacity(
         for job in jobs
     )
     total_jobs_at_limit = sum(parse_job_array_count(job['job_id']) for job in jobs_at_limit)
+    total_jobs_paused = sum(parse_job_array_count(job['job_id']) for job in jobs_in_paused_facilities)
 
     # Calculate resource totals for jobs with capacity
     total_cpus = 0
@@ -3513,10 +3596,22 @@ def filter_pending_jobs_by_account_capacity(
             total_gpus += gpus * job_count
 
     # Single consolidated line for daemon mode
-    logger.info(f"pending_jobs total_found={sum(len(jobs) for jobs in pending_jobs_by_account.values())} accounts={len(pending_jobs_by_account)} with_capacity={total_jobs_with_capacity} at_limit={total_jobs_at_limit} facilities={len(unique_facilities)} users={len(unique_users)} cpus={total_cpus} mem_gb={total_mem_gb:.1f} gpus={total_gpus}")
+    # Calculate total from the original input (all jobs are now categorized into the three mutually exclusive lists)
+    original_total = total_jobs_with_capacity + total_jobs_at_limit + total_jobs_paused
+    # Count unique accounts across all categories
+    all_accounts = set()
+    all_accounts.update(jobs_with_capacity_by_account.keys())
+    all_accounts.update(job["account"] for job in jobs_at_limit)
+    all_accounts.update(job["account"] for job in jobs_in_paused_facilities)
+    logger.info(f"pending_jobs total_found={original_total} accounts={len(all_accounts)} with_capacity={total_jobs_with_capacity} at_limit={total_jobs_at_limit} paused={total_jobs_paused} facilities={len(unique_facilities)} users={len(unique_users)} cpus={total_cpus} mem_gb={total_mem_gb:.1f} gpus={total_gpus}")
+
+    if jobs_in_paused_facilities:
+        num_paused_facilities = len([f for f, (paused, _) in paused_facilities.items() if paused])
+        verbose_log(f"jobs_in_paused_facilities count={total_jobs_paused} facilities={num_paused_facilities} reason=facility_overrun_external_limits")
 
     if jobs_at_limit:
-        verbose_log(f"jobs_at_limit count={total_jobs_at_limit} accounts={len(pending_jobs_by_account) - len(jobs_with_capacity_by_account)} reason=account_limits_exceeded")
+        num_accounts_at_limit = len(set(job["account"] for job in jobs_at_limit))
+        verbose_log(f"jobs_at_limit count={total_jobs_at_limit} accounts={num_accounts_at_limit} reason=account_limits_exceeded")
 
     if not jobs_with_capacity_by_account:
         logger.info("no_actionable_jobs reason=all_pending_jobs_at_account_limits")
