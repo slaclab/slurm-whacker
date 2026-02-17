@@ -941,7 +941,7 @@ def get_jobs_reqtres(job_ids: List[str]) -> Dict[str, Dict[str, Any]]:
         job_ids: List of job IDs to fetch
 
     Returns:
-        Dictionary mapping job_id to {'gpus': int, 'mem_gb': float}
+        Dictionary mapping job_id to {'gpus': int, 'mem_gb': float, 'exclusive': bool}
     """
     jobs_tres = {}
 
@@ -957,7 +957,7 @@ def get_jobs_reqtres(job_ids: List[str]) -> Dict[str, Dict[str, Any]]:
 
     if not output:
         # Return empty results for all requested jobs
-        return {job_id: {"gpus": 0, "mem_gb": 0.0} for job_id in job_ids}
+        return {job_id: {"gpus": 0, "mem_gb": 0.0, "exclusive": False} for job_id in job_ids}
 
     # Parse the output and filter for requested job IDs
     for line in output.split("\n"):
@@ -977,10 +977,15 @@ def get_jobs_reqtres(job_ids: List[str]) -> Dict[str, Dict[str, Any]]:
 
         mem_gb = 0.0
         gpus = 0
+        exclusive = False
 
-        # Parse the one-line format: JobId=123 ... ReqTRES=cpu=4,mem=128G,...
+        # Parse the one-line format: JobId=123 ... ReqTRES=cpu=4,mem=128G,... OverSubscribe=...
         for field in line.split():
-            if field.startswith("ReqTRES="):
+            if field.startswith("OverSubscribe="):
+                oversubscribe_value = field.split("=", 1)[1]
+                # OverSubscribe=USER or OverSubscribe=NO means exclusive, OverSubscribe=OK means shared
+                exclusive = oversubscribe_value in ("USER", "NO")
+            elif field.startswith("ReqTRES="):
                 tres_str = field.split("=", 1)[1]
                 # Parse TRES string like "cpu=240,mem=937.50G,billing=240"
                 for item in tres_str.split(","):
@@ -1002,26 +1007,31 @@ def get_jobs_reqtres(job_ids: List[str]) -> Dict[str, Dict[str, Any]]:
                                 mem_gb = float(mem_str) / 1024.0
                         except (ValueError, IndexError):
                             pass
-                break
 
-        jobs_tres[job_id] = {"gpus": gpus, "mem_gb": mem_gb}
+        jobs_tres[job_id] = {"gpus": gpus, "mem_gb": mem_gb, "exclusive": exclusive}
 
     # Fill in any missing jobs with default values
     for job_id in job_ids:
         if job_id not in jobs_tres:
-            jobs_tres[job_id] = {"gpus": 0, "mem_gb": 0.0}
+            jobs_tres[job_id] = {"gpus": 0, "mem_gb": 0.0, "exclusive": False}
 
     return jobs_tres
 
 
-def get_pending_jobs_with_assocgrpnodelimit() -> Dict[str, List[Dict[str, str]]]:
+def get_pending_jobs_with_assocgrpnodelimit(process_grpnodelimit: bool = True) -> Dict[str, List[Dict[str, str]]]:
     """
-    Get all pending jobs with AssocGrpNodeLimit reason, organized by account.
+    Get all pending jobs with AssocGrpNodeLimit or Priority reason, organized by account.
+
+    Args:
+        process_grpnodelimit: If True, include AssocGrpNodeLimit jobs. If False, only Priority jobs.
 
     Returns:
         Dictionary mapping account names to lists of pending job dictionaries
     """
-    trace_log("Querying for pending jobs with AssocGrpNodeLimit...")
+    if process_grpnodelimit:
+        trace_log("Querying for pending jobs with AssocGrpNodeLimit or Priority...")
+    else:
+        trace_log("Querying for pending jobs with Priority only (GrpNodeLimit processing disabled)...")
 
     cmd = [
         "squeue",
@@ -1059,7 +1069,14 @@ def get_pending_jobs_with_assocgrpnodelimit() -> Dict[str, List[Dict[str, str]]]
             tres_per_node,
         ) = parts
 
-        if "AssocGrpNodeLimit" in reason and "preemptable" not in qos.lower():
+        # Check if job matches our criteria based on processing flags
+        matches_criteria = False
+        if process_grpnodelimit and "AssocGrpNodeLimit" in reason:
+            matches_criteria = True
+        if reason == "Priority":
+            matches_criteria = True
+
+        if matches_criteria and "preemptable" not in qos.lower():
             # Parse GPU count from tres_per_node (format: "gpu:type:count" or "N/A")
             gpu_count = 0
             if (
@@ -1108,7 +1125,7 @@ def get_pending_jobs_with_assocgrpnodelimit() -> Dict[str, List[Dict[str, str]]]
         gpu_count = job_info["gpu_count"]
 
         # Look up ReqTRES
-        req_tres = jobs_tres.get(job_id, {"gpus": 0, "mem_gb": 0.0})
+        req_tres = jobs_tres.get(job_id, {"gpus": 0, "mem_gb": 0.0, "exclusive": False})
 
         # Use ReqTRES memory if available, otherwise fall back to squeue memory
         # Note: squeue %m returns memory per core, so multiply by number of cores
@@ -1134,6 +1151,7 @@ def get_pending_jobs_with_assocgrpnodelimit() -> Dict[str, List[Dict[str, str]]]
             "cpus": job_info["cpus"],
             "mem": mem_gb,
             "gpus": str(gpu_count),
+            "exclusive": req_tres["exclusive"],
         }
         pending_jobs_by_account[account].append(job_dict)
 
@@ -1585,6 +1603,219 @@ def get_preemptable_jobs_on_nodes(nodes: Set[str]) -> List[Dict[str, str]]:
         )
 
     return preemptable_jobs
+
+
+def get_nodes_with_only_preemptable_jobs(partition: str) -> Dict[str, List[Dict[str, Any]]]:
+    """
+    Find nodes that have ONLY preemptable jobs running on them (no regular jobs).
+
+    This is used for exclusive pending jobs that need an entire node.
+
+    Args:
+        partition: The partition to filter nodes by
+
+    Returns:
+        Dictionary mapping node names to lists of preemptable jobs running on them.
+        Only includes nodes where ALL running jobs are preemptable.
+    """
+    trace_log(f"Finding nodes with only preemptable jobs on partition {partition}...")
+
+    # Query all running jobs on the specified partition
+    cmd = [
+        "squeue",
+        "--states=RUNNING",
+        "--partition=" + partition,
+        "--format=%i|%u|%a|%q|%N|%Q|%t|%C|%m|%b|%P",
+        "--noheader",
+    ]
+
+    output = run_command(cmd)
+    if not output:
+        return {}
+
+    # Track jobs per node and whether node has any non-preemptable jobs
+    node_jobs: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+    nodes_with_non_preemptable: Set[str] = set()
+
+    for line in output.split("\n"):
+        if not line.strip():
+            continue
+
+        parts = line.strip().split("|")
+        if len(parts) < 11:
+            continue
+
+        (
+            job_id,
+            user,
+            account,
+            qos,
+            job_nodelist,
+            priority,
+            state,
+            cpus,
+            mem,
+            tres_per_node,
+            job_partition,
+        ) = parts
+
+        # Expand nodelist to get all nodes this job is running on
+        job_nodes = expand_nodelist(job_nodelist)
+
+        is_preemptable = "preempt" in qos.lower()
+
+        for node in job_nodes:
+            if is_preemptable:
+                # Parse GPU count from tres_per_node
+                gpu_count = 0
+                if tres_per_node and tres_per_node != "N/A" and "gpu:" in tres_per_node.lower():
+                    for tres_item in tres_per_node.split(","):
+                        if "gpu:" in tres_item.lower():
+                            parts_gpu = tres_item.split(":")
+                            if len(parts_gpu) >= 3:
+                                try:
+                                    gpu_count = int(parts_gpu[2])
+                                except ValueError:
+                                    gpu_count = 0
+                            break
+
+                # Calculate memory
+                num_cores = int(cpus) if cpus.isdigit() else 1
+                mem_gb = convert_memory_to_gb(mem, num_cores)
+
+                job_info = {
+                    "job_id": job_id,
+                    "user": user,
+                    "account": account,
+                    "qos": qos,
+                    "nodelist": job_nodelist,
+                    "priority": priority,
+                    "state": state,
+                    "nodes": job_nodes,
+                    "cpus": cpus,
+                    "mem": mem_gb,
+                    "gpus": str(gpu_count),
+                    "partition": job_partition,
+                }
+                node_jobs[node].append(job_info)
+            else:
+                # Mark this node as having non-preemptable jobs
+                nodes_with_non_preemptable.add(node)
+
+    # Filter to only include nodes that have NO non-preemptable jobs
+    nodes_only_preemptable = {}
+    for node, jobs in node_jobs.items():
+        if node not in nodes_with_non_preemptable and jobs:
+            nodes_only_preemptable[node] = jobs
+
+    trace_log(f"Found {len(nodes_only_preemptable)} node(s) with only preemptable jobs on partition {partition}")
+
+    return nodes_only_preemptable
+
+
+def process_exclusive_pending_jobs(
+    exclusive_jobs_by_account: Dict[str, List[Dict[str, Any]]],
+    node_mem_info: Dict[str, Dict[str, float]],
+) -> Dict[str, List[Dict[str, Any]]]:
+    """
+    Process exclusive pending jobs by finding nodes with only preemptable jobs.
+
+    For exclusive jobs, we need to find nodes that have ONLY preemptable jobs
+    running on them, then terminate all those jobs so the exclusive job can
+    take over the entire node.
+
+    Node selection prioritizes:
+    1. Minimum number of jobs to terminate (least disruptive)
+    2. Lowest total priority of jobs to terminate (prefer killing lower priority jobs)
+
+    Args:
+        exclusive_jobs_by_account: Dictionary mapping account names to lists of exclusive pending jobs
+        node_mem_info: Node memory information dictionary
+
+    Returns:
+        Dictionary mapping account names to lists of preemptable jobs to terminate
+    """
+    if not exclusive_jobs_by_account:
+        return {}
+
+    jobs_to_terminate_by_account: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+
+    # Track nodes we've already decided to clear (to avoid double-counting)
+    nodes_being_cleared: Set[str] = set()
+
+    # Cache partition query results to avoid repeated squeue calls
+    partition_nodes_cache: Dict[str, Dict[str, List[Dict[str, Any]]]] = {}
+
+    for account, pending_jobs in exclusive_jobs_by_account.items():
+        verbose_log(f"Processing {len(pending_jobs)} exclusive pending job(s) for account {account}")
+
+        for pending_job in pending_jobs:
+            partition = pending_job.get("partition")
+            if not partition:
+                continue
+
+            # Find nodes with only preemptable jobs on this partition (use cache if available)
+            if partition not in partition_nodes_cache:
+                partition_nodes_cache[partition] = get_nodes_with_only_preemptable_jobs(partition)
+            nodes_only_preemptable = partition_nodes_cache[partition]
+
+            if not nodes_only_preemptable:
+                verbose_log(f"No nodes with only preemptable jobs found on partition {partition} for exclusive job {pending_job['job_id']}")
+                continue
+
+            # Find the best node to clear based on:
+            # 1. Minimum number of jobs (least disruptive)
+            # 2. Lowest total priority (prefer killing lower priority jobs)
+            selected_node = None
+            selected_jobs = None
+            best_job_count = float("inf")
+            best_total_priority = float("inf")
+
+            for node, preemptable_jobs in nodes_only_preemptable.items():
+                if node in nodes_being_cleared:
+                    continue
+
+                job_count = len(preemptable_jobs)
+
+                # Calculate total priority of all jobs on this node
+                # Lower priority number means lower priority (should be killed first)
+                total_priority = 0
+                for job in preemptable_jobs:
+                    try:
+                        total_priority += int(job.get("priority", 0))
+                    except (ValueError, TypeError):
+                        total_priority += 0
+
+                # Select this node if:
+                # 1. It has fewer jobs than current best, OR
+                # 2. Same number of jobs but lower total priority
+                if (job_count < best_job_count) or (job_count == best_job_count and total_priority < best_total_priority):
+                    selected_node = node
+                    selected_jobs = preemptable_jobs
+                    best_job_count = job_count
+                    best_total_priority = total_priority
+
+            if selected_node and selected_jobs:
+                verbose_log(f"Selected node {selected_node} for exclusive job {pending_job['job_id']} - will terminate {len(selected_jobs)} preemptable job(s) (total_priority={best_total_priority})")
+                nodes_being_cleared.add(selected_node)
+
+                # Add all preemptable jobs on this node to termination list
+                # Avoid duplicates (same job might span multiple nodes)
+                existing_job_ids = {j["job_id"] for j in jobs_to_terminate_by_account[account]}
+                for job in selected_jobs:
+                    if job["job_id"] not in existing_job_ids:
+                        jobs_to_terminate_by_account[account].append(job)
+                        existing_job_ids.add(job["job_id"])
+
+                # Continue to the next pending exclusive job
+                # (each exclusive job only needs one node, which we've now selected)
+
+    # Log summary
+    total_jobs = sum(len(jobs) for jobs in jobs_to_terminate_by_account.values())
+    if total_jobs > 0:
+        logger.info(f"exclusive_job_processing nodes_to_clear={len(nodes_being_cleared)} preemptable_jobs_to_terminate={total_jobs}")
+
+    return dict(jobs_to_terminate_by_account)
 
 
 def get_node_job_statistics(nodes: Set[str]) -> Dict[str, Dict]:
@@ -2468,6 +2699,7 @@ def display_pending_jobs_summary(pending_jobs: List[Dict]) -> None:
     def make_entry_stats():
         return {
             "jobs": 0,
+            "exclusive_jobs": 0,
             "cpus": 0,
             "mem_gb": 0.0,
             "gpus": 0,
@@ -2478,6 +2710,7 @@ def display_pending_jobs_summary(pending_jobs: List[Dict]) -> None:
 
     # Overall totals
     total_jobs = 0
+    total_exclusive_jobs = 0
     total_cpus = 0
     total_mem_gb = 0.0
     total_gpus = 0
@@ -2491,6 +2724,9 @@ def display_pending_jobs_summary(pending_jobs: List[Dict]) -> None:
 
         # Get job count (handles job arrays)
         job_count = parse_job_array_count(job.get("job_id", ""))
+
+        # Check if job is exclusive
+        is_exclusive = job.get("exclusive", False)
 
         # Parse resources
         try:
@@ -2522,6 +2758,8 @@ def display_pending_jobs_summary(pending_jobs: List[Dict]) -> None:
 
         # Update stats for this entry (multiply by job_count for arrays)
         entry_stats[key]["jobs"] += job_count
+        if is_exclusive:
+            entry_stats[key]["exclusive_jobs"] += job_count
         entry_stats[key]["cpus"] += cpus * job_count
         entry_stats[key]["mem_gb"] += mem_gb * job_count
         entry_stats[key]["gpus"] += gpus * job_count
@@ -2529,6 +2767,8 @@ def display_pending_jobs_summary(pending_jobs: List[Dict]) -> None:
 
         # Update totals (multiply by job_count for arrays)
         total_jobs += job_count
+        if is_exclusive:
+            total_exclusive_jobs += job_count
         total_cpus += cpus * job_count
         total_mem_gb += mem_gb * job_count
         total_gpus += gpus * job_count
@@ -2560,6 +2800,7 @@ def display_pending_jobs_summary(pending_jobs: List[Dict]) -> None:
             repo,
             user,
             stats['jobs'],
+            stats['exclusive_jobs'],
             stats['cpus'],
             stats['mem_gb'],
             stats['gpus'],
@@ -2572,6 +2813,7 @@ def display_pending_jobs_summary(pending_jobs: List[Dict]) -> None:
         TableColumn("Repo", 15, "left"),
         TableColumn("User", 15, "left"),
         TableColumn("Jobs", 6, "right"),
+        TableColumn("Excl", 6, "right"),
         TableColumn("CPUs", 6, "right"),
         TableColumn("Mem(GB)", 9, "right"),
         TableColumn("GPUs", 6, "right"),
@@ -3353,6 +3595,7 @@ def display_consolidated_preemptable_jobs(account_results: List[Dict]) -> None:
 def execute_account_terminations(
     account_results: List[Dict],
     dry_run: bool,
+    max_jobs_to_terminate: int = 10,
 ) -> None:
     """
     Execute or simulate job termination for all accounts.
@@ -3360,6 +3603,7 @@ def execute_account_terminations(
     Args:
         account_results: List of results from process_account for each account
         dry_run: If True, only simulate the termination
+        max_jobs_to_terminate: Maximum number of jobs to terminate (default: 10)
     """
     # Collect all jobs to terminate, deduplicating by job_id
     all_jobs_dict = {}
@@ -3370,6 +3614,11 @@ def execute_account_terminations(
                 all_jobs_dict[job_id] = job
 
     all_jobs_to_terminate = list(all_jobs_dict.values())
+
+    # Limit the number of jobs to terminate
+    if len(all_jobs_to_terminate) > max_jobs_to_terminate:
+        logger.info(f"termination_limit total_candidates={len(all_jobs_to_terminate)} max_allowed={max_jobs_to_terminate}")
+        all_jobs_to_terminate = all_jobs_to_terminate[:max_jobs_to_terminate]
 
     if not all_jobs_to_terminate:
         logger.info("termination_result action=none reason=no_jobs_selected")
@@ -3508,6 +3757,9 @@ def filter_pending_jobs_by_account_capacity(
             # Get job count for arrays
             job_count = parse_job_array_count(job['job_id'])
 
+            # Check if job is exclusive
+            is_exclusive = "Yes" if job.get("exclusive", False) else "No"
+
             rows.append([
                 job['job_id'],
                 job_count,
@@ -3515,6 +3767,7 @@ def filter_pending_jobs_by_account_capacity(
                 job['account'],
                 status,
                 blocked_by,
+                is_exclusive,
                 req.get('cpus', 'N/A'),
                 f"{req['mem_gb']:.1f}GB" if 'mem_gb' in req else 'N/A',
                 req.get('gpus', 'N/A'),
@@ -3531,6 +3784,7 @@ def filter_pending_jobs_by_account_capacity(
             TableColumn("Account", 28, "left"),
             TableColumn("Status", 10, "left"),
             TableColumn("Blocked", 10, "left"),
+            TableColumn("Excl", 4, "center"),
             TableColumn("CPU-Req", 7, "right"),
             TableColumn("Mem-Req", 8, "right"),
             TableColumn("GPU-Req", 7, "right"),
@@ -3557,6 +3811,7 @@ def filter_pending_jobs_by_account_capacity(
     total_cpus = 0
     total_mem_gb = 0.0
     total_gpus = 0
+    total_exclusive_jobs = 0
     unique_facilities = set()
     unique_users = set()
 
@@ -3595,6 +3850,10 @@ def filter_pending_jobs_by_account_capacity(
             total_mem_gb += mem_gb * job_count
             total_gpus += gpus * job_count
 
+            # Count exclusive jobs
+            if job.get("exclusive", False):
+                total_exclusive_jobs += job_count
+
     # Single consolidated line for daemon mode
     # Calculate total from the original input (all jobs are now categorized into the three mutually exclusive lists)
     original_total = total_jobs_with_capacity + total_jobs_at_limit + total_jobs_paused
@@ -3603,7 +3862,7 @@ def filter_pending_jobs_by_account_capacity(
     all_accounts.update(jobs_with_capacity_by_account.keys())
     all_accounts.update(job["account"] for job in jobs_at_limit)
     all_accounts.update(job["account"] for job in jobs_in_paused_facilities)
-    logger.info(f"pending_jobs total_found={original_total} accounts={len(all_accounts)} with_capacity={total_jobs_with_capacity} at_limit={total_jobs_at_limit} paused={total_jobs_paused} facilities={len(unique_facilities)} users={len(unique_users)} cpus={total_cpus} mem_gb={total_mem_gb:.1f} gpus={total_gpus}")
+    logger.info(f"pending_jobs total_found={original_total} accounts={len(all_accounts)} with_capacity={total_jobs_with_capacity} at_limit={total_jobs_at_limit} paused={total_jobs_paused} exclusive={total_exclusive_jobs} facilities={len(unique_facilities)} users={len(unique_users)} cpus={total_cpus} mem_gb={total_mem_gb:.1f} gpus={total_gpus}")
 
     if jobs_in_paused_facilities:
         num_paused_facilities = len([f for f, (paused, _) in paused_facilities.items() if paused])
@@ -3950,29 +4209,53 @@ def process_accounts(
     count=True,
     help="Increase verbosity: -v for tables, -vv for debug logs"
 )
-def main(dry_run: bool, verbose: int):
+@click.option(
+    "--disable-exclusive-processing",
+    is_flag=True,
+    default=False,
+    help="Disable processing of pending exclusive jobs (enabled by default)",
+)
+@click.option(
+    "--disable-grpnodelimit-processing",
+    is_flag=True,
+    default=False,
+    help="Disable processing of pending GrpNodeLimit jobs (enabled by default)",
+)
+@click.option(
+    "--max-jobs-to-terminate",
+    type=int,
+    default=10,
+    help="Maximum number of jobs to terminate per run (default: 10)",
+)
+def main(dry_run: bool, verbose: int, disable_exclusive_processing: bool, disable_grpnodelimit_processing: bool, max_jobs_to_terminate: int):
     """
-    Manage preemptable Slurm jobs blocking AssocGrpNodeLimit pending jobs.
+    Manage preemptable Slurm jobs blocking AssocGrpNodeLimit or Priority pending jobs.
 
-    This tool identifies pending jobs that are blocked due to AssocGrpNodeLimit
+    This tool identifies pending jobs that are blocked due to AssocGrpNodeLimit or Priority
     and finds preemptable jobs that can be terminated to free up resources.
 
     Account Format: Accounts are expected in format <facility>:<repo> or <facility>:<repo>@<cluster>
 
     Jobs are matched by facility AND partition - each partition is processed independently
     to ensure preemptable jobs only serve pending jobs on the same partition.
+
+    For exclusive jobs (requesting full nodes), the tool finds nodes running only
+    preemptable jobs and terminates all jobs on those nodes to free them up.
     """
     setup_logger(verbose)
 
     start_time = time.time()
-    logger.info("slurm_whacker_start dry_run={} verbosity={}".format(dry_run, verbose))
+    logger.info("slurm_whacker_start dry_run={} verbosity={} exclusive_processing={} grpnodelimit_processing={} max_jobs_to_terminate={}".format(
+        dry_run, verbose, not disable_exclusive_processing, not disable_grpnodelimit_processing, max_jobs_to_terminate))
 
     # Log nodelist expansion method
     if not HAS_HOSTLIST:
         verbose_log("Using scontrol for nodelist expansion (consider installing 'python-hostlist' for better performance)")
 
     # Step 1: Get pending jobs with AssocGrpNodeLimit (organized by account)
-    pending_jobs_by_account = get_pending_jobs_with_assocgrpnodelimit()
+    pending_jobs_by_account = get_pending_jobs_with_assocgrpnodelimit(
+        process_grpnodelimit=not disable_grpnodelimit_processing
+    )
     if not pending_jobs_by_account:
         elapsed = time.time() - start_time
         logger.info(f"slurm_whacker_complete status=no_pending_jobs elapsed_sec={elapsed:.2f}")
@@ -3985,35 +4268,105 @@ def main(dry_run: bool, verbose: int):
         logger.info(f"slurm_whacker_complete status=no_actionable_jobs elapsed_sec={elapsed:.2f}")
         return
 
-    # Step 3: Display pending jobs detailed table (verbose mode only)
+    # Step 3: Separate exclusive and non-exclusive pending jobs
+    exclusive_jobs_by_account: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+    non_exclusive_jobs_by_account: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+
+    for account, jobs in pending_jobs_by_account.items():
+        for job in jobs:
+            if job.get("exclusive", False):
+                exclusive_jobs_by_account[account].append(job)
+            else:
+                non_exclusive_jobs_by_account[account].append(job)
+
+    exclusive_count = sum(len(jobs) for jobs in exclusive_jobs_by_account.values())
+    non_exclusive_count = sum(len(jobs) for jobs in non_exclusive_jobs_by_account.values())
+    logger.info(f"pending_job_classification exclusive={exclusive_count} non_exclusive={non_exclusive_count}")
+
+    # Step 4: Display pending jobs detailed table (verbose mode only)
     all_pending_jobs = []
     for jobs in pending_jobs_by_account.values():
         all_pending_jobs.extend(jobs)
     display_pending_jobs_summary(all_pending_jobs)
 
-    # Step 4: Get nodes for pending jobs (organized by account)
-    account_nodes = get_nodes_for_pending_jobs(pending_jobs_by_account)
-    if not account_nodes:
-        return
+    # Step 5: Process exclusive pending jobs (find nodes with only preemptable jobs)
+    exclusive_jobs_to_terminate: Dict[str, List[Dict[str, Any]]] = {}
+    if exclusive_jobs_by_account and not disable_exclusive_processing:
+        # Get node memory info for exclusive job processing
+        # We need to query all nodes on relevant partitions
+        exclusive_partitions = set()
+        for jobs in exclusive_jobs_by_account.values():
+            for job in jobs:
+                if job.get("partition"):
+                    exclusive_partitions.add(job["partition"])
 
-    # Step 5: Get and filter preemptable jobs
-    preemptable_jobs = get_and_filter_preemptable_jobs(account_nodes, pending_jobs_by_account)
-    if not preemptable_jobs:
+        exclusive_jobs_to_terminate = process_exclusive_pending_jobs(
+            dict(exclusive_jobs_by_account),
+            {},  # node_mem_info not needed for exclusive processing
+        )
+
+    # Step 6: Process non-exclusive pending jobs with existing flow
+    account_results = []
+    preemptable_jobs = []
+    node_mem_info = {}
+
+    if non_exclusive_jobs_by_account:
+        # Get nodes for non-exclusive pending jobs (organized by account)
+        account_nodes = get_nodes_for_pending_jobs(dict(non_exclusive_jobs_by_account))
+
+        if account_nodes:
+            # Get and filter preemptable jobs
+            preemptable_jobs = get_and_filter_preemptable_jobs(account_nodes, dict(non_exclusive_jobs_by_account))
+
+            if preemptable_jobs:
+                # Get node memory information
+                all_nodes = set()
+                for nodes in account_nodes.values():
+                    all_nodes.update(nodes)
+                node_mem_info = get_node_memory_info(all_nodes)
+
+                # Process each account independently based on limits and usage
+                account_results = process_accounts(dict(non_exclusive_jobs_by_account), preemptable_jobs, node_mem_info)
+
+    # Step 7: Merge exclusive job terminations into account results
+    for account, jobs_to_terminate in exclusive_jobs_to_terminate.items():
+        # Find existing account result or create new one
+        existing_result = None
+        for result in account_results:
+            if result["account"] == account:
+                existing_result = result
+                break
+
+        if existing_result:
+            # Add exclusive jobs to existing termination list (avoid duplicates)
+            existing_job_ids = {j["job_id"] for j in existing_result["jobs_to_terminate"]}
+            for job in jobs_to_terminate:
+                if job["job_id"] not in existing_job_ids:
+                    existing_result["jobs_to_terminate"].append(job)
+        else:
+            # Create new account result for exclusive jobs
+            account_results.append({
+                "account": account,
+                "pending_count": len(exclusive_jobs_by_account.get(account, [])),
+                "preemptable_count": len(jobs_to_terminate),
+                "jobs_to_terminate": jobs_to_terminate,
+                "analysis": None,
+                "limits": None,
+                "usage": None,
+                "at_limit": False,
+                "limit_type": None,
+            })
+
+    # Check if we have any work to do
+    total_jobs_to_terminate = sum(len(r.get("jobs_to_terminate", [])) for r in account_results)
+    if not account_results or total_jobs_to_terminate == 0:
         elapsed = time.time() - start_time
-        logger.info(f"slurm_whacker_complete status=no_preemptable_jobs elapsed_sec={elapsed:.2f}")
+        logger.info(f"slurm_whacker_complete status=no_jobs_to_terminate elapsed_sec={elapsed:.2f}")
         return
 
-    # Step 6: Get node memory information
-    all_nodes = set()
-    for nodes in account_nodes.values():
-        all_nodes.update(nodes)
-    node_mem_info = get_node_memory_info(all_nodes)
-
-    # Step 7: Process each account independently based on limits and usage
-    account_results = process_accounts(pending_jobs_by_account, preemptable_jobs, node_mem_info)
-
-    # Step 8: Facility-based processing and analysis
-    process_facility_consolidation(account_results, preemptable_jobs)
+    # Step 8: Facility-based processing and analysis (only if we have preemptable jobs from non-exclusive flow)
+    if preemptable_jobs:
+        process_facility_consolidation(account_results, preemptable_jobs)
 
     # Step 9: Display summary
     display_summary(account_results)
@@ -4022,7 +4375,7 @@ def main(dry_run: bool, verbose: int):
     display_consolidated_preemptable_jobs(account_results)
 
     # Step 11: Execute termination (or dry-run) for all accounts
-    execute_account_terminations(account_results, dry_run)
+    execute_account_terminations(account_results, dry_run, max_jobs_to_terminate)
 
     elapsed = time.time() - start_time
     logger.info(f"slurm_whacker_complete status=finished elapsed_sec={elapsed:.2f}")
