@@ -7,6 +7,10 @@ preemptable jobs that can be killed to free up resources.
 
 Usage:
     python3 kill_preemptable_jobs.py [--dry-run] [--verbose]
+    python3 kill_preemptable_jobs.py --daemonize [SECONDS]
+
+Options:
+    --daemonize, -d [SECONDS]  Run continuously in the background (default: 60s)
 """
 
 import subprocess
@@ -4197,52 +4201,13 @@ def process_accounts(
     return account_results
 
 
-@click.command()
-@click.option(
-    "--dry-run",
-    is_flag=True,
-    help="Show what would be done without actually killing jobs",
-)
-@click.option(
-    "--verbose",
-    "-v",
-    count=True,
-    help="Increase verbosity: -v for tables, -vv for debug logs"
-)
-@click.option(
-    "--disable-exclusive-processing",
-    is_flag=True,
-    default=False,
-    help="Disable processing of pending exclusive jobs (enabled by default)",
-)
-@click.option(
-    "--disable-grpnodelimit-processing",
-    is_flag=True,
-    default=False,
-    help="Disable processing of pending GrpNodeLimit jobs (enabled by default)",
-)
-@click.option(
-    "--max-jobs-to-terminate",
-    type=int,
-    default=10,
-    help="Maximum number of jobs to terminate per run (default: 10)",
-)
-def main(dry_run: bool, verbose: int, disable_exclusive_processing: bool, disable_grpnodelimit_processing: bool, max_jobs_to_terminate: int):
+def run_once(dry_run: bool, verbose: int, disable_exclusive_processing: bool, disable_grpnodelimit_processing: bool, max_jobs_to_terminate: int):
     """
-    Manage preemptable Slurm jobs blocking AssocGrpNodeLimit or Priority pending jobs.
+    Run one iteration of the preemptable job management process.
 
-    This tool identifies pending jobs that are blocked due to AssocGrpNodeLimit or Priority
+    This function identifies pending jobs that are blocked due to AssocGrpNodeLimit or Priority
     and finds preemptable jobs that can be terminated to free up resources.
-
-    Account Format: Accounts are expected in format <facility>:<repo> or <facility>:<repo>@<cluster>
-
-    Jobs are matched by facility AND partition - each partition is processed independently
-    to ensure preemptable jobs only serve pending jobs on the same partition.
-
-    For exclusive jobs (requesting full nodes), the tool finds nodes running only
-    preemptable jobs and terminates all jobs on those nodes to free them up.
     """
-    setup_logger(verbose)
 
     start_time = time.time()
     logger.info("slurm_whacker_start dry_run={} verbosity={} exclusive_processing={} grpnodelimit_processing={} max_jobs_to_terminate={}".format(
@@ -4379,6 +4344,82 @@ def main(dry_run: bool, verbose: int, disable_exclusive_processing: bool, disabl
 
     elapsed = time.time() - start_time
     logger.info(f"slurm_whacker_complete status=finished elapsed_sec={elapsed:.2f}")
+
+
+@click.command()
+@click.option(
+    "--dry-run",
+    is_flag=True,
+    help="Show what would be done without actually killing jobs",
+)
+@click.option(
+    "--verbose",
+    "-v",
+    count=True,
+    help="Increase verbosity: -v for tables, -vv for debug logs"
+)
+@click.option(
+    "--disable-exclusive-processing",
+    is_flag=True,
+    default=False,
+    help="Disable processing of pending exclusive jobs (enabled by default)",
+)
+@click.option(
+    "--disable-grpnodelimit-processing",
+    is_flag=True,
+    default=False,
+    help="Disable processing of pending GrpNodeLimit jobs (enabled by default)",
+)
+@click.option(
+    "--max-jobs-to-terminate",
+    type=int,
+    default=10,
+    help="Maximum number of jobs to terminate per run (default: 10)",
+)
+@click.option(
+    "--daemonize",
+    "-d",
+    type=int,
+    is_flag=False,
+    flag_value=60,
+    default=None,
+    help="Run continuously in the background, processing jobs at regular intervals (default: 60 seconds)",
+)
+def main(dry_run: bool, verbose: int, disable_exclusive_processing: bool, disable_grpnodelimit_processing: bool, max_jobs_to_terminate: int, daemonize: Optional[int]):
+    """
+    Manage preemptable Slurm jobs blocking AssocGrpNodeLimit or Priority pending jobs.
+
+    This tool identifies pending jobs that are blocked due to AssocGrpNodeLimit or Priority
+    and finds preemptable jobs that can be terminated to free up resources.
+
+    Account Format: Accounts are expected in format <facility>:<repo> or <facility>:<repo>@<cluster>
+
+    Jobs are matched by facility AND partition - each partition is processed independently
+    to ensure preemptable jobs only serve pending jobs on the same partition.
+
+    For exclusive jobs (requesting full nodes), the tool finds nodes running only
+    preemptable jobs and terminates all jobs on those nodes to free them up.
+
+    Use --daemonize [SECONDS] to run continuously in the background, processing at regular
+    intervals. Default interval is 60 seconds if not specified.
+    """
+    setup_logger(verbose)
+
+    if daemonize is not None:
+        interval = daemonize
+        logger.info(f"slurm_whacker_daemon_start interval_sec={interval} dry_run={dry_run}")
+        iteration = 0
+        while True:
+            iteration += 1
+            logger.info(f"slurm_whacker_daemon_iteration iteration={iteration}")
+            try:
+                run_once(dry_run, verbose, disable_exclusive_processing, disable_grpnodelimit_processing, max_jobs_to_terminate)
+            except Exception as e:
+                logger.error(f"slurm_whacker_daemon_error iteration={iteration} error={e}")
+            logger.info(f"slurm_whacker_daemon_sleeping interval_sec={interval}")
+            time.sleep(interval)
+    else:
+        run_once(dry_run, verbose, disable_exclusive_processing, disable_grpnodelimit_processing, max_jobs_to_terminate)
 
 
 if __name__ == "__main__":
