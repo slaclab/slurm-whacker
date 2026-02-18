@@ -1073,14 +1073,23 @@ def get_pending_jobs_with_assocgrpnodelimit(process_grpnodelimit: bool = True) -
             tres_per_node,
         ) = parts
 
-        # Check if job matches our criteria based on processing flags
+        # Check if job matches our criteria based on processing flags.
+        #
+        # Policy:
+        #   1) Always consider pending jobs blocked by AssocGrpNodeLimit (when enabled)
+        #   2) Consider pending jobs blocked by Priority ONLY if the job is exclusive
         matches_criteria = False
+        priority_candidate = False
+
         if process_grpnodelimit and "AssocGrpNodeLimit" in reason:
             matches_criteria = True
-        if reason == "Priority":
-            matches_criteria = True
 
-        if matches_criteria and "preemptable" not in qos.lower():
+        if reason == "Priority":
+            # We can't determine exclusivity from squeue output alone; mark as a candidate
+            # and filter after ReqTRES lookup.
+            priority_candidate = True
+
+        if (matches_criteria or priority_candidate) and "preemptable" not in qos.lower():
             # Parse GPU count from tres_per_node (format: "gpu:type:count" or "N/A")
             gpu_count = 0
             if (
@@ -1130,6 +1139,10 @@ def get_pending_jobs_with_assocgrpnodelimit(process_grpnodelimit: bool = True) -
 
         # Look up ReqTRES
         req_tres = jobs_tres.get(job_id, {"gpus": 0, "mem_gb": 0.0, "exclusive": False})
+
+        # Enforce policy: Priority pending jobs are only included if they are exclusive.
+        if job_info.get("reason") == "Priority" and not req_tres.get("exclusive", False):
+            continue
 
         # Use ReqTRES memory if available, otherwise fall back to squeue memory
         # Note: squeue %m returns memory per core, so multiply by number of cores
@@ -3635,6 +3648,25 @@ def execute_account_terminations(
         nodelist = job.get('nodelist', ','.join(job.get('nodes', [])))
         logger.info(f"job_to_kill job_id={job['job_id']} user={job['user']} account={job['account']} facility={facility} partition={partition} priority={job['priority']} cpus={job.get('cpus', 0)} mem={job.get('mem', 'N/A')} gpus={job.get('gpus', 0)} node_count={len(job['nodes'])} nodelist={nodelist} dry_run={dry_run}")
 
+    # Build causal intent map: job_id -> pending jobs that caused this job to be selected.
+    # We take this directly from per-account planning results to preserve causality.
+    # If multiple accounts select the same victim job, we union their pending jobs.
+    intent_by_job_id = defaultdict(list)
+    for result in account_results:
+        per_job_intent = result.get("jobs_to_terminate_intent", {}) or {}
+        for job_id, pjs in per_job_intent.items():
+            intent_by_job_id[job_id].extend(pjs or [])
+
+    # De-duplicate pending jobs per victim job_id
+    dedup_intent_by_job_id = {}
+    for job_id, pjs in intent_by_job_id.items():
+        uniq = {}
+        for pj in pjs:
+            pj_id = pj.get("job_id")
+            if pj_id and pj_id not in uniq:
+                uniq[pj_id] = pj
+        dedup_intent_by_job_id[job_id] = list(uniq.values())
+
     if dry_run:
         logger.info(f"termination_result dry_run=true would_cancel={len(all_jobs_to_terminate)}")
     else:
@@ -3646,11 +3678,36 @@ def execute_account_terminations(
             partition = job.get("partition", "N/A")
             nodelist = job.get('nodelist', ','.join(job.get('nodes', [])))
 
+            intended_pending = dedup_intent_by_job_id.get(job.get("job_id"), [])
+            intended_pending_count = len(intended_pending)
+
+            # Provide a compact summary plus a small sample for log readability
+            intended_ids = [pj.get("job_id", "unknown") for pj in intended_pending]
+            intended_ids_sample = ",".join(intended_ids[:5])
+            if intended_pending_count > 5:
+                intended_ids_sample = f"{intended_ids_sample},...(+{intended_pending_count - 5})"
+
             if kill_job(job["job_id"]):
-                logger.info(f"job_canceled job_id={job['job_id']} user={job['user']} account={job['account']} facility={facility} partition={partition} nodelist={nodelist}")
+                logger.info(
+                    f"job_canceled job_id={job['job_id']} user={job['user']} account={job['account']} facility={facility} partition={partition} nodelist={nodelist} "
+                    f"intended_pending_jobs={intended_pending_count} intended_pending_job_ids={intended_ids_sample}"
+                )
                 success_count += 1
+
+                # In verbose mode, log a few per-job details (requested resources and reason) for the intended pending jobs
+                if VERBOSITY >= 1 and intended_pending:
+                    for pj in intended_pending[:5]:
+                        logger.debug(
+                            f"job_canceled_intent canceled_job_id={job['job_id']} facility={facility} "
+                            f"pending_job_id={pj.get('job_id','unknown')} pending_user={pj.get('user','unknown')} pending_account={pj.get('account','unknown')} "
+                            f"pending_partition={pj.get('partition','unknown')} pending_reason={pj.get('reason','unknown')} "
+                            f"pending_cpus={pj.get('cpus','0')} pending_mem={pj.get('mem','0GB')} pending_gpus={pj.get('gpus','0')} pending_exclusive={pj.get('exclusive', False)}"
+                        )
             else:
-                logger.error(f"job_cancel_failed job_id={job['job_id']} user={job['user']} account={job['account']} facility={facility} partition={partition} nodelist={nodelist}")
+                logger.error(
+                    f"job_cancel_failed job_id={job['job_id']} user={job['user']} account={job['account']} facility={facility} partition={partition} nodelist={nodelist} "
+                    f"intended_pending_jobs={intended_pending_count} intended_pending_job_ids={intended_ids_sample}"
+                )
                 fail_count += 1
 
         logger.info(f"termination_result dry_run=false success={success_count} failed={fail_count} total={success_count + fail_count}")
@@ -4017,6 +4074,7 @@ def process_account(
             "pending_count": len(pending_jobs),
             "preemptable_count": 0,
             "jobs_to_terminate": [],
+            "jobs_to_terminate_intent": {},  # job_id -> list[pending_job]
             "analysis": None,
             "limits": None,
             "usage": None,
@@ -4050,6 +4108,7 @@ def process_account(
             "pending_count": len(pending_jobs),
             "preemptable_count": 0,
             "jobs_to_terminate": [],
+            "jobs_to_terminate_intent": {},  # job_id -> list[pending_job]
             "analysis": None,
             "limits": account_limits,
             "usage": account_usage,
@@ -4091,6 +4150,7 @@ def process_account(
     # Process each partition within this account
     partition_analyses = {}
     all_jobs_to_terminate = []
+    jobs_to_terminate_intent = defaultdict(list)  # job_id -> list[pending_job]
 
     for partition in sorted(pending_by_partition.keys()):
         partition_pending = pending_by_partition[partition]
@@ -4113,6 +4173,21 @@ def process_account(
         # Select jobs to terminate for this partition
         partition_jobs_to_terminate = select_jobs_to_terminate(partition_preemptable, analysis, node_mem_info)
         all_jobs_to_terminate.extend(partition_jobs_to_terminate)
+
+        # Causal mapping: these terminations are intended to relieve pressure from THIS account's pending jobs
+        # on this partition. Attach the pending job list as intent for each selected termination.
+        for j in partition_jobs_to_terminate:
+            jobs_to_terminate_intent[j.get("job_id")].extend(partition_pending)
+
+    # De-duplicate intent list per job_id (avoid repeats if multiple partitions/paths append same pending jobs)
+    deduped_intent = {}
+    for job_id, pjs in jobs_to_terminate_intent.items():
+        uniq = {}
+        for pj in pjs:
+            pj_id = pj.get("job_id")
+            if pj_id and pj_id not in uniq:
+                uniq[pj_id] = pj
+        deduped_intent[job_id] = list(uniq.values())
 
     # Log nodes being considered (only from preemptable jobs on relevant partitions)
     # Filter to only show preemptable jobs on partitions where this account has pending jobs
@@ -4146,9 +4221,14 @@ def process_account(
 
     return {
         "account": account,
+        # Include full pending job details so termination logging can correlate cancellations
+        # with the pending pressure they are intended to relieve.
+        "pending_jobs": pending_jobs,
         "pending_count": len(pending_jobs),
         "preemptable_count": len(account_preemptable),
         "jobs_to_terminate": all_jobs_to_terminate,
+        # Causal mapping: job_id -> pending jobs that triggered selection
+        "jobs_to_terminate_intent": deduped_intent,
         "sorted_jobs": sorted_jobs,
         "analysis": partition_analyses,
         "limits": account_limits,
