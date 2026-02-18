@@ -45,6 +45,66 @@ def verbose_log(message: str) -> None:
         logger.debug(message)
 
 
+def format_job_scope(*, account: Optional[str], user: Optional[str], partition: Optional[str], qos: Optional[str]) -> Optional[str]:
+    """
+    Format a condensed job scope token for logs:
+
+        <facility>:<repo>/<user>@<partition>^<qos>
+
+    Returns None if the scope can't be formed (missing required parts).
+
+    Notes:
+    - facility/repo are parsed from the Slurm account (<facility>:<repo>@<partition>)
+    - partition is taken from the job field (not from account cluster), because they're not always identical
+    """
+    if not account or not user or not partition or not qos:
+        return None
+
+    parsed = parse_account(account)
+    facility = parsed.get("facility")
+    repo = parsed.get("repo")
+
+    if not facility or not repo:
+        return None
+
+    return f"{facility}:{repo}/{user}@{partition}^{qos}"
+
+
+def format_account_user(*, account: Optional[str], user: Optional[str]) -> Optional[str]:
+    """
+    Format account/user shorthand for logs:
+
+        <facility>:<repo>/<user>
+
+    Returns None if the token can't be formed (missing required parts).
+    """
+    if not account or not user:
+        return None
+
+    parsed = parse_account(account)
+    facility = parsed.get("facility")
+    repo = parsed.get("repo")
+
+    if not facility or not repo:
+        return None
+
+    return f"{facility}:{repo}/{user}"
+
+
+def format_partition_qos(*, partition: Optional[str], qos: Optional[str]) -> Optional[str]:
+    """
+    Format partition/qos shorthand for logs:
+
+        <partition>^<qos>
+
+    Returns None if the token can't be formed (missing required parts).
+    """
+    if not partition or not qos:
+        return None
+
+    return f"{partition}^{qos}"
+
+
 def debug_log(message: str) -> None:
     """
     Log a message for detailed analysis output (-vv).
@@ -350,7 +410,7 @@ def display_table(
     # Calculate separator width if not provided
     if separator_width is None:
         # Sum column widths + separators between columns
-        separator_width = sum(col.width for col in columns) + (len(columns) - 1) * 3  # 3 chars for " | "
+        separator_width = sum(col.width for col in columns) + (len(columns) - 1) * 2  # 2 chars for "  "
 
     # Display title with separators
     if title:
@@ -361,7 +421,7 @@ def display_table(
 
     # Display header
     header_parts = [col.format_header() for col in columns]
-    log_func(" | ".join(header_parts))
+    log_func("  ".join(header_parts))
     log_func("-" * separator_width)
 
     # Display rows
@@ -371,7 +431,7 @@ def display_table(
             continue
 
         row_parts = [col.format_value(val) for col, val in zip(columns, row)]
-        log_func(" | ".join(row_parts))
+        log_func("  ".join(row_parts))
 
     # Display footer
     if title:
@@ -701,8 +761,11 @@ def get_account_usage(account: str) -> Optional[Dict[str, Any]]:
         "jobs": jobs,
     }
 
+    parsed = parse_account(account)
+    facility = parsed.get("facility", "unknown")
+    repo = parsed.get("repo", "unknown")
     verbose_log(
-        f"account_usage account={account} jobs={len(jobs)} cpus={total_cpus} "
+        f"account_usage account={facility}:{repo} jobs={len(jobs)} cpus={total_cpus} "
         f"mem_gb={total_mem_gb:.1f} gpus={total_gpus} nodes={len(all_nodes)}"
     )
 
@@ -2255,23 +2318,23 @@ def display_node_job_statistics(node_stats: Dict[str, Dict]) -> None:
                 int(stats["non_preemptable_resources"]["gpus"]),
             ])
 
-        # Define columns
+        # Define columns (condensed)
         columns = [
-            TableColumn("Node", 20, "left"),
-            TableColumn("Free-CPU", 9, "right"),
-            TableColumn("Free-Mem", 9, "right"),
-            TableColumn("Free-GPU", 9, "right"),
-            TableColumn("Preempt", 7, "right"),
-            TableColumn("P-CPUs", 7, "right"),
-            TableColumn("P-Mem(GB)", 10, "right"),
-            TableColumn("P-GPUs", 7, "right"),
-            TableColumn("Non-Pre", 8, "right"),
-            TableColumn("NP-CPUs", 8, "right"),
-            TableColumn("NP-Mem(GB)", 11, "right"),
-            TableColumn("NP-GPUs", 8, "right"),
+            TableColumn("Node", 16, "left"),
+            TableColumn("Fr-CPU", 7, "right"),
+            TableColumn("Fr-Mem", 7, "right"),
+            TableColumn("Fr-GPU", 7, "right"),
+            TableColumn("Premt", 6, "right"),
+            TableColumn("P-CPU", 6, "right"),
+            TableColumn("P-Mem", 6, "right"),
+            TableColumn("P-GPU", 6, "right"),
+            TableColumn("NonPr", 6, "right"),
+            TableColumn("N-CPU", 6, "right"),
+            TableColumn("N-Mem", 6, "right"),
+            TableColumn("N-GPU", 6, "right"),
         ]
 
-        display_table("", columns, rows, log_level="debug", separator_width=150)
+        display_table("", columns, rows, log_level="debug", separator_width=110)
 
 
 def parse_tres_value(tres_str: str, is_memory: bool = False) -> float:
@@ -2808,36 +2871,34 @@ def display_pending_jobs_summary(pending_jobs: List[Dict]) -> None:
     # Prepare rows for table
     rows = []
     for (facility, repo, user), stats in sorted_entries:
-        partitions_str = ", ".join(sorted(stats["partitions"])[:2])
-        if len(stats["partitions"]) > 2:
-            partitions_str += "..."
+        # Get first partition for display (most common case)
+        partition = sorted(stats["partitions"])[0] if stats["partitions"] else "?"
+
+        # Use condensed scope format: facility:repo/user@partition
+        scope = f"{facility}:{repo}/{user}@{partition}"
+        if len(stats["partitions"]) > 1:
+            scope += f"+{len(stats['partitions'])-1}"  # Indicate multiple partitions
 
         rows.append([
-            facility,
-            repo,
-            user,
+            scope,
             stats['jobs'],
             stats['exclusive_jobs'],
             stats['cpus'],
-            stats['mem_gb'],
+            f"{stats['mem_gb']:.0f}",
             stats['gpus'],
-            partitions_str
         ])
 
     # Define columns
     columns = [
-        TableColumn("Facility", 12, "left"),
-        TableColumn("Repo", 15, "left"),
-        TableColumn("User", 15, "left"),
-        TableColumn("Jobs", 6, "right"),
-        TableColumn("Excl", 6, "right"),
-        TableColumn("CPUs", 6, "right"),
-        TableColumn("Mem(GB)", 9, "right"),
-        TableColumn("GPUs", 6, "right"),
-        TableColumn("Partition", 12, "left"),
+        TableColumn("Scope", 40, "left"),
+        TableColumn("Jobs", 5, "right"),
+        TableColumn("Excl", 4, "right"),
+        TableColumn("CPUs", 5, "right"),
+        TableColumn("Mem", 6, "right"),
+        TableColumn("GPUs", 4, "right"),
     ]
 
-    display_table("", columns, rows, log_level="debug", separator_width=100)
+    display_table("", columns, rows, log_level="debug", separator_width=80)
 
 
 def display_resource_analysis(analysis: Dict, partition: str = "unknown", account: str = "unknown") -> None:
@@ -2891,7 +2952,9 @@ def display_resource_analysis(analysis: Dict, partition: str = "unknown", accoun
                 f"gpus={analysis['total_gpus_needed']}_needed/{analysis['cumulative_gpus_at_min']}_available"
             )
 
-        debug_log(f"insufficient_resources facility={facility} partition={partition} {' '.join(issues)}")
+        part_qos = format_partition_qos(partition=partition, qos=None)
+        part_display = part_qos if part_qos else partition
+        debug_log(f"insufficient_resources facility={facility} partition={part_display} {' '.join(issues)}")
 
 
 def select_jobs_to_terminate(sorted_jobs: List[Dict], analysis: Dict, node_mem_info: Optional[Dict[str, Dict[str, float]]] = None) -> List[Dict]:
@@ -3099,23 +3162,30 @@ def display_all_jobs_with_status(
     verbose_log("=" * 70)
 
     # Print header
-    header = f"{'Status':<7} {'#':<4} {'Job ID':<14} {'User':<10} {'Account':<30} {'Facility':<10} {'Repo':<12} {'Priority':<8} {'CPUs':<5} {'Mem':<8} {'GPUs':<5} {'Partition':<10} {'Nodes':<5} {'Nodelist'}"
+    header = f"{'Status':<7} {'#':<4} {'Job ID':<14} {'Scope':<40} {'Priority':<8} {'CPUs':<5} {'Mem':<8} {'GPUs':<5} {'Nodes':<5} {'Nodelist'}"
     verbose_log(header)
-    verbose_log("-" * 170)
+    verbose_log("-" * 140)
 
     # Create a set of job IDs that will be killed for fast lookup
     jobs_to_kill_ids = {job["job_id"] for job in jobs_to_terminate}
 
     for idx, job in enumerate(sorted_jobs, 1):
-        parsed = parse_account(job["account"])
-        facility = parsed["facility"]
-        repo = parsed["repo"] or "N/A"
         node_count = len(job["nodes"])
 
-        # Truncate account and nodelist if too long
-        account = job["account"]
-        if len(account) > 30:
-            account = account[:27] + "..."
+        # Use condensed scope format
+        scope = format_job_scope(
+            account=job.get("account"),
+            user=job.get("user"),
+            partition=job.get("partition"),
+            qos=job.get("qos")
+        )
+        if not scope:
+            # Fallback if scope can't be formed
+            scope = f"{job.get('account', 'N/A')}/{job.get('user', 'N/A')}"
+
+        # Truncate scope if too long
+        if len(scope) > 40:
+            scope = scope[:37] + "..."
 
         nodelist = job["nodelist"]
         if len(nodelist) > 20:
@@ -3132,12 +3202,7 @@ def display_all_jobs_with_status(
         else:
             status = "○ KEEP"
 
-        # Get partition info
-        partition_name = job.get("partition", "N/A")
-        if len(partition_name) > 10:
-            partition_name = partition_name[:7] + "..."
-
-        line = f"{status:<7} {idx:<4} {job['job_id']:<14} {job['user']:<10} {account:<30} {facility:<10} {repo:<12} {job['priority']:<8} {cpus:<5} {mem:<8} {gpus:<5} {partition_name:<10} {node_count:<5} {nodelist}"
+        line = f"{status:<7} {idx:<4} {job['job_id']:<14} {scope:<40} {job['priority']:<8} {cpus:<5} {mem:<8} {gpus:<5} {node_count:<5} {nodelist}"
         verbose_log(line)
 
     verbose_log("")
@@ -3154,22 +3219,28 @@ def execute_job_termination(
 
     if dry_run:
         job_ids = [job["job_id"] for job in jobs_to_terminate]
-        logger.info(f"dry_run=true jobs_to_kill={len(jobs_to_terminate)} job_ids={','.join(job_ids)}")
+        logger.info(f"dry_run jobs_to_terminate={len(jobs_to_terminate)} job_ids={','.join(job_ids)}")
     else:
         success_count = 0
         fail_count = 0
 
         for idx, job in enumerate(jobs_to_terminate, 1):
-            facility = get_facility_from_account(job["account"])
+            scope = format_job_scope(
+                account=job.get("account"),
+                user=job.get("user"),
+                partition=job.get("partition"),
+                qos=job.get("qos"),
+            )
+            scope_kv = f" scope={scope}" if scope else ""
 
             if kill_job(job["job_id"]):
                 logger.info(
-                    f"job_canceled job_id={job['job_id']} user={job['user']} account={job['account']} facility={facility} priority={job['priority']} nodes={len(job['nodes'])}"
+                    f"job_canceled{scope_kv} job_id={job['job_id']} priority={job['priority']} nodes={len(job['nodes'])}"
                 )
                 success_count += 1
             else:
                 logger.error(
-                    f"job_cancel_failed job_id={job['job_id']} user={job['user']} account={job['account']} facility={facility} priority={job['priority']} nodes={len(job['nodes'])}"
+                    f"job_cancel_failed{scope_kv} job_id={job['job_id']} priority={job['priority']} nodes={len(job['nodes'])}"
                 )
                 fail_count += 1
 
@@ -3294,7 +3365,7 @@ def process_facility(facility: str, facility_accounts: List[Dict], preemptable_j
     accounts_list = ','.join([result['account'] for result in facility_accounts])
 
     # Single-line summary for info level
-    logger.info(f"facility_process facility={facility} accounts={total_accounts} pending={total_pending} preemptable={total_preemptable} to_kill={total_to_kill}")
+    logger.info(f"facility_process facility={facility} accounts={total_accounts} pending={total_pending} preemptable={total_preemptable} to_terminate={total_to_kill}")
 
     # Get all jobs from this facility (both running and preemptable)
     # Exclude jobs with <facility>:default@<partition> accounts as they don't count against AssocGrpNodeLimit
@@ -3352,9 +3423,12 @@ def process_facility(facility: str, facility_accounts: List[Dict], preemptable_j
                 for job in jobs_on_node:
                     job_id = job.get("job_id", "N/A")
                     account = job.get("account", "N/A")
+                    user = job.get("user")
                     mem_gb = job.get("mem_gb", 0)
                     state = job.get("state", "N/A")
-                    debug_log(f"      job_id={job_id} account={account} mem_gb={mem_gb:.2f} state={state}")
+                    account_user = format_account_user(account=account, user=user)
+                    account_display = account_user if account_user else account
+                    debug_log(f"      job_id={job_id} account={account_display} mem_gb={mem_gb:.2f} state={state}")
 
         debug_log("")
 
@@ -3441,11 +3515,11 @@ def display_facility_node_analysis(facility: str, distribution: Dict[str, Any]) 
         return
 
     if fragmentation > 0.3:
-        verbose_log(f"High fragmentation detected for {facility} - multiple accounts sharing many nodes")
+        verbose_log(f"fragmentation_high facility={facility} status=multiple_accounts_sharing_nodes")
     elif fragmentation > 0.1:
-        verbose_log(f"Moderate fragmentation for {facility} - some node sharing across accounts")
+        verbose_log(f"fragmentation_moderate facility={facility} status=some_node_sharing")
     else:
-        verbose_log(f"Low fragmentation for {facility} - good account-to-node consolidation")
+        verbose_log(f"fragmentation_low facility={facility} status=good_consolidation")
 
     # Show details of multi-account nodes
     if distribution["multi_account_nodes"]:
@@ -3568,27 +3642,34 @@ def display_consolidated_preemptable_jobs(account_results: List[Dict]) -> None:
         return
 
     verbose_log("")
-    verbose_log("=" * 100)
+    verbose_log("=" * 80)
     verbose_log("CURRENTLY RUNNING PREEMPTABLE JOBS (CONSOLIDATED)")
-    verbose_log("=" * 100)
-    verbose_log(f"Total preemptable jobs: {len(all_jobs)} | WILL BE KILLED: {len(jobs_to_kill_ids)} (★) | PRESERVED: {len(all_jobs) - len(jobs_to_kill_ids)} (○)")
+    verbose_log("=" * 80)
+    verbose_log(f"Total: {len(all_jobs)} | WILL BE KILLED: {len(jobs_to_kill_ids)} (★) | PRESERVED: {len(all_jobs) - len(jobs_to_kill_ids)} (○)")
     verbose_log("")
 
     # Print header
-    header = f"{'Status':<7} {'#':<4} {'Job ID':<14} {'User':<10} {'Partition':<15} {'Facility':<10} {'Repo':<12} {'Priority':<8} {'CPUs':<5} {'Mem':<8} {'GPUs':<5} {'Nodes':<5} {'Nodelist'}"
+    header = f"{'St':<3} {'#':<4} {'Job ID':<14} {'Scope':<40} {'Pri':<5} {'CPUs':<5} {'Mem':<6} {'GPUs':<4} {'Nodes':<5} {'Nodelist'}"
     verbose_log(header)
-    verbose_log("-" * 160)
+    verbose_log("-" * 120)
 
     for idx, job in enumerate(all_jobs, 1):
-        parsed = parse_account(job["account"])
-        facility = parsed["facility"]
-        repo = parsed["repo"] or "N/A"
         node_count = len(job["nodes"])
 
-        # Get partition
-        partition = job.get("partition", "N/A")
-        if len(partition) > 15:
-            partition = partition[:12] + "..."
+        # Use condensed scope format
+        scope = format_job_scope(
+            account=job.get("account"),
+            user=job.get("user"),
+            partition=job.get("partition"),
+            qos=job.get("qos")
+        )
+        if not scope:
+            # Fallback if scope can't be formed
+            scope = f"{job.get('account', 'N/A')}/{job.get('user', 'N/A')}"
+
+        # Truncate scope if too long
+        if len(scope) > 40:
+            scope = scope[:37] + "..."
 
         nodelist = job["nodelist"]
         if len(nodelist) > 20:
@@ -3597,15 +3678,18 @@ def display_consolidated_preemptable_jobs(account_results: List[Dict]) -> None:
         # Get TRES info
         cpus = job.get("cpus", "N/A")
         mem = job.get("mem", "N/A")
+        # Remove GB suffix if present
+        if isinstance(mem, str) and mem.endswith("GB"):
+            mem = mem[:-2]
         gpus = job.get("gpus", "0")
 
         # Determine status marker
         if job["job_id"] in jobs_to_kill_ids:
-            status = "★ KILL"
+            status = "★"
         else:
-            status = "○ KEEP"
+            status = "○"
 
-        line = f"{status:<7} {idx:<4} {job['job_id']:<14} {job['user']:<10} {partition:<15} {facility:<10} {repo:<12} {job['priority']:<8} {cpus:<5} {mem:<8} {gpus:<5} {node_count:<5} {nodelist}"
+        line = f"{status:<3} {idx:<4} {job['job_id']:<14} {scope:<40} {job['priority']:<5} {cpus:<5} {mem:<6} {gpus:<4} {node_count:<5} {nodelist}"
         verbose_log(line)
 
 
@@ -3643,10 +3727,15 @@ def execute_account_terminations(
 
     # Log each job to be terminated with dry_run status
     for job in all_jobs_to_terminate:
-        facility = get_facility_from_account(job["account"])
-        partition = job.get("partition", "N/A")
         nodelist = job.get('nodelist', ','.join(job.get('nodes', [])))
-        logger.info(f"job_to_kill job_id={job['job_id']} user={job['user']} account={job['account']} facility={facility} partition={partition} priority={job['priority']} cpus={job.get('cpus', 0)} mem={job.get('mem', 'N/A')} gpus={job.get('gpus', 0)} node_count={len(job['nodes'])} nodelist={nodelist} dry_run={dry_run}")
+        scope = format_job_scope(
+            account=job.get("account"),
+            user=job.get("user"),
+            partition=job.get("partition"),
+            qos=job.get("qos"),
+        )
+        scope_kv = f" scope={scope}" if scope else ""
+        logger.info(f"job_to_kill{scope_kv} job_id={job['job_id']} priority={job['priority']} cpus={job.get('cpus', 0)} mem={job.get('mem', 'N/A')} gpus={job.get('gpus', 0)} node_count={len(job['nodes'])} nodelist={nodelist} dry_run={dry_run}")
 
     # Build causal intent map: job_id -> pending jobs that caused this job to be selected.
     # We take this directly from per-account planning results to preserve causality.
@@ -3674,8 +3763,6 @@ def execute_account_terminations(
         fail_count = 0
 
         for job in all_jobs_to_terminate:
-            facility = get_facility_from_account(job["account"])
-            partition = job.get("partition", "N/A")
             nodelist = job.get('nodelist', ','.join(job.get('nodes', [])))
 
             intended_pending = dedup_intent_by_job_id.get(job.get("job_id"), [])
@@ -3688,8 +3775,15 @@ def execute_account_terminations(
                 intended_ids_sample = f"{intended_ids_sample},...(+{intended_pending_count - 5})"
 
             if kill_job(job["job_id"]):
+                scope = format_job_scope(
+                    account=job.get("account"),
+                    user=job.get("user"),
+                    partition=job.get("partition"),
+                    qos=job.get("qos"),
+                )
+                scope_kv = f" scope={scope}" if scope else ""
                 logger.info(
-                    f"job_canceled job_id={job['job_id']} user={job['user']} account={job['account']} facility={facility} partition={partition} nodelist={nodelist} "
+                    f"job_canceled{scope_kv} job_id={job['job_id']} nodelist={nodelist} "
                     f"intended_pending_jobs={intended_pending_count} intended_pending_job_ids={intended_ids_sample}"
                 )
                 success_count += 1
@@ -3697,15 +3791,28 @@ def execute_account_terminations(
                 # In verbose mode, log a few per-job details (requested resources and reason) for the intended pending jobs
                 if VERBOSITY >= 1 and intended_pending:
                     for pj in intended_pending[:5]:
+                        pj_scope = format_job_scope(
+                            account=pj.get('account'),
+                            user=pj.get('user'),
+                            partition=pj.get('partition'),
+                            qos=pj.get('qos')
+                        )
+                        pj_scope_kv = f" scope={pj_scope}" if pj_scope else ""
                         logger.debug(
-                            f"job_canceled_intent canceled_job_id={job['job_id']} facility={facility} "
-                            f"pending_job_id={pj.get('job_id','unknown')} pending_user={pj.get('user','unknown')} pending_account={pj.get('account','unknown')} "
-                            f"pending_partition={pj.get('partition','unknown')} pending_reason={pj.get('reason','unknown')} "
+                            f"job_canceled_intent{pj_scope_kv} canceled_job_id={job['job_id']} "
+                            f"pending_job_id={pj.get('job_id','unknown')} pending_reason={pj.get('reason','unknown')} "
                             f"pending_cpus={pj.get('cpus','0')} pending_mem={pj.get('mem','0GB')} pending_gpus={pj.get('gpus','0')} pending_exclusive={pj.get('exclusive', False)}"
                         )
             else:
+                scope = format_job_scope(
+                    account=job.get("account"),
+                    user=job.get("user"),
+                    partition=job.get("partition"),
+                    qos=job.get("qos"),
+                )
+                scope_kv = f" scope={scope}" if scope else ""
                 logger.error(
-                    f"job_cancel_failed job_id={job['job_id']} user={job['user']} account={job['account']} facility={facility} partition={partition} nodelist={nodelist} "
+                    f"job_cancel_failed{scope_kv} job_id={job['job_id']} nodelist={nodelist} "
                     f"intended_pending_jobs={intended_pending_count} intended_pending_job_ids={intended_ids_sample}"
                 )
                 fail_count += 1
@@ -3819,45 +3926,48 @@ def filter_pending_jobs_by_account_capacity(
             job_count = parse_job_array_count(job['job_id'])
 
             # Check if job is exclusive
-            is_exclusive = "Yes" if job.get("exclusive", False) else "No"
+            is_exclusive = "Y" if job.get("exclusive", False) else "N"
+
+            # Use condensed account/user format
+            account_user = format_account_user(account=job['account'], user=job['user'])
+            if not account_user:
+                account_user = f"{job['account'][:15]}../{job['user']}"
 
             rows.append([
                 job['job_id'],
                 job_count,
-                job['user'],
-                job['account'],
-                status,
-                blocked_by,
+                account_user,
+                status[:8],
+                blocked_by[:8],
                 is_exclusive,
                 req.get('cpus', 'N/A'),
-                f"{req['mem_gb']:.1f}GB" if 'mem_gb' in req else 'N/A',
+                f"{req['mem_gb']:.0f}" if 'mem_gb' in req else 'N/A',
                 req.get('gpus', 'N/A'),
                 avail_cpus_str,
                 avail_mem_str,
                 avail_gpus_str,
             ])
 
-        # Define columns
+        # Define columns (condensed)
         columns = [
-            TableColumn("Job ID", 16, "left"),
-            TableColumn("Count", 5, "right"),
-            TableColumn("User", 10, "left"),
-            TableColumn("Account", 28, "left"),
-            TableColumn("Status", 10, "left"),
-            TableColumn("Blocked", 10, "left"),
-            TableColumn("Excl", 4, "center"),
-            TableColumn("CPU-Req", 7, "right"),
-            TableColumn("Mem-Req", 8, "right"),
-            TableColumn("GPU-Req", 7, "right"),
-            TableColumn("CPU-Avl", 7, "right"),
-            TableColumn("Mem-Avl", 8, "right"),
-            TableColumn("GPU-Avl", 7, "right"),
+            TableColumn("Job ID", 14, "left"),
+            TableColumn("Cnt", 3, "right"),
+            TableColumn("Account/User", 24, "left"),
+            TableColumn("Status", 8, "left"),
+            TableColumn("Blocked", 8, "left"),
+            TableColumn("Ex", 2, "center"),
+            TableColumn("C-Req", 5, "right"),
+            TableColumn("M-Req", 5, "right"),
+            TableColumn("G-Req", 5, "right"),
+            TableColumn("C-Avl", 5, "right"),
+            TableColumn("M-Avl", 5, "right"),
+            TableColumn("G-Avl", 5, "right"),
         ]
 
         # Count total jobs including job arrays
         total_job_count = sum(parse_job_array_count(job['job_id']) for job in all_pending_jobs)
         title = f"PENDING JOBS CAPACITY CHECK ({total_job_count} total jobs, {len(all_pending_jobs)} entries)"
-        display_table(title, columns, rows, log_level="debug", separator_width=130, separator_char="-")
+        display_table(title, columns, rows, log_level="debug", separator_width=105, separator_char="-")
 
     # Report summary - count job arrays properly
     total_jobs_with_capacity = sum(
@@ -3927,11 +4037,11 @@ def filter_pending_jobs_by_account_capacity(
 
     if jobs_in_paused_facilities:
         num_paused_facilities = len([f for f, (paused, _) in paused_facilities.items() if paused])
-        verbose_log(f"jobs_in_paused_facilities count={total_jobs_paused} facilities={num_paused_facilities} reason=facility_overrun_external_limits")
+        verbose_log(f"paused_facilities jobs={total_jobs_paused} facilities={num_paused_facilities} reason=external_limits")
 
     if jobs_at_limit:
         num_accounts_at_limit = len(set(job["account"] for job in jobs_at_limit))
-        verbose_log(f"jobs_at_limit count={total_jobs_at_limit} accounts={num_accounts_at_limit} reason=account_limits_exceeded")
+        verbose_log(f"at_limit jobs={total_jobs_at_limit} accounts={num_accounts_at_limit} reason=account_limits_exceeded")
 
     if not jobs_with_capacity_by_account:
         logger.info("no_actionable_jobs reason=all_pending_jobs_at_account_limits")
@@ -4116,8 +4226,11 @@ def process_account(
 
     # Display account limits and usage
     parsed_limits = account_limits.get("parsed_limits", {})
-    debug_log(f"Account Limits: Nodes={parsed_limits.get('nodes', 0)}, CPUs={parsed_limits.get('cpus', 0)}, Mem={parsed_limits.get('mem_gb', 0):.1f}GB, GPUs={parsed_limits.get('gpus', 0)}")
-    debug_log(f"Current Usage: Nodes={account_usage['total_nodes']}, CPUs={account_usage['total_cpus']}, Mem={account_usage['total_mem_gb']:.1f}GB, GPUs={account_usage['total_gpus']}")
+    parsed = parse_account(account)
+    facility = parsed.get("facility", "unknown")
+    repo = parsed.get("repo", "unknown")
+    debug_log(f"account_limits account={facility}:{repo} nodes={parsed_limits.get('nodes', 0)} cpus={parsed_limits.get('cpus', 0)} mem_gb={parsed_limits.get('mem_gb', 0):.1f} gpus={parsed_limits.get('gpus', 0)}")
+    debug_log(f"account_usage account={facility}:{repo} nodes={account_usage['total_nodes']} cpus={account_usage['total_cpus']} mem_gb={account_usage['total_mem_gb']:.1f} gpus={account_usage['total_gpus']}")
 
     # Check if account is at or over limit
     at_limit = False
@@ -4217,7 +4330,7 @@ def process_account(
         debug_log(f"Nodes being considered ({len(account_nodes)} total): {' | '.join(partition_summaries)}")
 
     # Single-line summary for daemon mode
-    logger.info(f"process_account account={account} pending={len(pending_jobs)} preemptable={len(account_preemptable)} to_terminate={len(all_jobs_to_terminate)} at_limit={at_limit} limit_type={limit_type or 'none'}")
+    logger.info(f"process_account account={facility}:{repo} pending={len(pending_jobs)} preemptable={len(account_preemptable)} to_terminate={len(all_jobs_to_terminate)} at_limit={at_limit} limit_type={limit_type or 'none'}")
 
     return {
         "account": account,
@@ -4290,7 +4403,7 @@ def run_once(dry_run: bool, verbose: int, disable_exclusive_processing: bool, di
     """
 
     start_time = time.time()
-    logger.info("slurm_whacker_start dry_run={} verbosity={} exclusive_processing={} grpnodelimit_processing={} max_jobs_to_terminate={}".format(
+    logger.info("slurm_whacker_start dry_run={} verbosity={} exclusive={} grpnodelimit={} max_terminate={}".format(
         dry_run, verbose, not disable_exclusive_processing, not disable_grpnodelimit_processing, max_jobs_to_terminate))
 
     # Log nodelist expansion method
@@ -4303,14 +4416,14 @@ def run_once(dry_run: bool, verbose: int, disable_exclusive_processing: bool, di
     )
     if not pending_jobs_by_account:
         elapsed = time.time() - start_time
-        logger.info(f"slurm_whacker_complete status=no_pending_jobs elapsed_sec={elapsed:.2f}")
+        logger.info(f"slurm_whacker_complete status=no_pending_jobs elapsed={elapsed:.2f}s")
         return
 
     # Step 2: Filter pending jobs by account capacity
     pending_jobs_by_account = filter_pending_jobs_by_account_capacity(pending_jobs_by_account)
     if not pending_jobs_by_account:
         elapsed = time.time() - start_time
-        logger.info(f"slurm_whacker_complete status=no_actionable_jobs elapsed_sec={elapsed:.2f}")
+        logger.info(f"slurm_whacker_complete status=no_actionable_jobs elapsed={elapsed:.2f}s")
         return
 
     # Step 3: Separate exclusive and non-exclusive pending jobs
@@ -4406,7 +4519,7 @@ def run_once(dry_run: bool, verbose: int, disable_exclusive_processing: bool, di
     total_jobs_to_terminate = sum(len(r.get("jobs_to_terminate", [])) for r in account_results)
     if not account_results or total_jobs_to_terminate == 0:
         elapsed = time.time() - start_time
-        logger.info(f"slurm_whacker_complete status=no_jobs_to_terminate elapsed_sec={elapsed:.2f}")
+        logger.info(f"slurm_whacker_complete status=no_jobs_to_terminate elapsed={elapsed:.2f}s")
         return
 
     # Step 8: Facility-based processing and analysis (only if we have preemptable jobs from non-exclusive flow)
@@ -4423,7 +4536,7 @@ def run_once(dry_run: bool, verbose: int, disable_exclusive_processing: bool, di
     execute_account_terminations(account_results, dry_run, max_jobs_to_terminate)
 
     elapsed = time.time() - start_time
-    logger.info(f"slurm_whacker_complete status=finished elapsed_sec={elapsed:.2f}")
+    logger.info(f"slurm_whacker_complete status=finished elapsed={elapsed:.2f}s")
 
 
 @click.command()
@@ -4487,7 +4600,7 @@ def main(dry_run: bool, verbose: int, disable_exclusive_processing: bool, disabl
 
     if daemonize is not None:
         interval = daemonize
-        logger.info(f"slurm_whacker_daemon_start interval_sec={interval} dry_run={dry_run}")
+        logger.info(f"slurm_whacker_daemon_start interval={interval}s dry_run={dry_run}")
         iteration = 0
         while True:
             iteration += 1
