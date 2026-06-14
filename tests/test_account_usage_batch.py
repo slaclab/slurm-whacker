@@ -24,9 +24,9 @@ from slurm.accounts import get_account_usage
 # Critically: account strings include the @cluster suffix (the SDF format)
 SQUEUE_TWO_ACCOUNTS = (
     "100|alice|fpd:g4sim@milano|preemptable|node1|50|RUNNING|48|30G|N/A|milano\n"
-    "101|bob  |fpd:g4sim@milano|preemptable|node2|40|RUNNING|16|8G |N/A|milano\n"
-    "200|carol|atlas:data@roma |normal     |node3|30|RUNNING|32|16G|N/A|roma  \n"
-    "201|dave |atlas:data@roma |normal     |node3|20|RUNNING|8 |4G |N/A|roma  \n"
+    "101|bob|fpd:g4sim@milano|preemptable|node2|40|RUNNING|16|8G|N/A|milano\n"
+    "200|carol|atlas:data@roma|normal|node3|30|RUNNING|32|16G|N/A|roma\n"
+    "201|dave|atlas:data@roma|normal|node3|20|RUNNING|8|4G|N/A|roma\n"
 )
 
 # Single account, jobs on multiple nodes to test total_nodes

@@ -39,7 +39,7 @@ from slurm.nodes import (  # noqa: F401
     _nodelist_cache, expand_nodelist, get_node_memory_info, get_node_job_statistics,
 )
 from slurm.accounts import (  # noqa: F401
-    get_account_limits, get_account_usage,
+    get_account_limits, get_account_usage, get_account_usage_batch,
     get_facility_from_account, is_facility_paused, check_account_capacity,
     clear_sacctmgr_cache,
 )
@@ -63,9 +63,14 @@ from analysis.facilities import (  # noqa: F401
 # ---------------------------------------------------------------------------
 
 def filter_pending_jobs_by_account_capacity(
-    pending_jobs_by_account: Dict[str, List[Dict[str, Any]]]
+    pending_jobs_by_account: Dict[str, List[Dict[str, Any]]],
+    usage_batch: Optional[Dict[str, Optional[Dict[str, Any]]]] = None,
 ) -> Tuple[Dict[str, List[Dict[str, Any]]], Dict[str, Dict]]:
     """Filter pending jobs to only those whose accounts have remaining capacity.
+
+    usage_batch: optional pre-fetched usage dict from get_account_usage_batch.
+        When provided, check_account_capacity uses the pre-fetched value instead
+        of issuing a per-account squeue call. Must be called BEFORE this function.
 
     Returns:
         (jobs_with_capacity_by_account, account_capacity_cache)
@@ -109,7 +114,14 @@ def filter_pending_jobs_by_account_capacity(
             continue
 
         if jobs:
-            capacity_check = check_account_capacity(account, jobs[0])
+            from slurm.accounts import _USAGE_NOT_PROVIDED
+            precomputed = (
+                usage_batch.get(account, _USAGE_NOT_PROVIDED)
+                if usage_batch is not None
+                else _USAGE_NOT_PROVIDED
+            )
+            capacity_check = check_account_capacity(account, jobs[0],
+                                                    precomputed_usage=precomputed)
             account_capacity_cache[account] = capacity_check
 
             if capacity_check["has_capacity"]:
@@ -810,7 +822,14 @@ def _run_once_inner(
         logger.info(f"slurm_whacker_complete status=no_pending_jobs elapsed={elapsed:.2f}s")
         return
 
-    pending_jobs_by_account, capacity_cache = filter_pending_jobs_by_account_capacity(pending_jobs_by_account)
+    # Batch fetch running-job usage for all pending accounts in one squeue call.
+    # Must happen BEFORE filter_pending_jobs_by_account_capacity so check_account_capacity
+    # can use the pre-fetched values without issuing per-account squeue calls.
+    usage_batch = get_account_usage_batch(set(pending_jobs_by_account.keys()))
+
+    pending_jobs_by_account, capacity_cache = filter_pending_jobs_by_account_capacity(
+        pending_jobs_by_account, usage_batch=usage_batch
+    )
     if not pending_jobs_by_account:
         elapsed = time.time() - start_time
         logger.info(f"slurm_whacker_complete status=no_actionable_jobs elapsed={elapsed:.2f}s")
