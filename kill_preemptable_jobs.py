@@ -20,7 +20,8 @@ from typing import Any, Dict, List, Optional, Set
 import click
 from loguru import logger
 
-from logging_utils import VERBOSITY, verbose_log, debug_log, trace_log, setup_logger  # noqa: F401
+import logging_utils
+from logging_utils import verbose_log, debug_log, trace_log, setup_logger  # noqa: F401
 from helpers import (  # noqa: F401
     parse_account, parse_job_array_count, parse_memory_to_gb,
     parse_gpu_count_from_tres, account_matches_filter,
@@ -570,7 +571,7 @@ def execute_account_terminations(
             )
             success_count += 1
 
-            if VERBOSITY >= 1 and intended_pending:
+            if logging_utils.VERBOSITY >= 1 and intended_pending:
                 for pj in intended_pending[:5]:
                     pj_scope = format_job_scope(
                         account=pj.get('account'), user=pj.get('user'),

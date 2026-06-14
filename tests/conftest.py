@@ -14,15 +14,11 @@ from loguru import logger
 def reset_global_state():
     """Reset module-level mutable state before and after each test."""
     logging_utils.VERBOSITY = 0
-    kjp.VERBOSITY = 0  # kept for backwards compat with tests that import kjp.VERBOSITY
     slurm_nodes._nodelist_cache.clear()
-    kjp._nodelist_cache.clear()  # same object, but clear both refs to be explicit
     logger.disable("kill_preemptable_jobs")
     yield
     logging_utils.VERBOSITY = 0
-    kjp.VERBOSITY = 0
     slurm_nodes._nodelist_cache.clear()
-    kjp._nodelist_cache.clear()
     logger.enable("kill_preemptable_jobs")
 
 
