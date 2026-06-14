@@ -237,32 +237,73 @@ def convert_memory_to_gb(mem_str: str, num_cores: int = 1) -> str:
     """
     if not mem_str or mem_str == "N/A":
         return "N/A"
+    value = parse_memory_to_gb(mem_str, num_cores)
+    return f"{value:.1f}GB"
 
-    mem_str = mem_str.strip().upper()
 
+def parse_memory_to_gb(mem_str: str, num_cores: int = 1) -> float:
+    """Return memory in GB as a float. Returns 0.0 on unparseable input.
+
+    Handles G/GB, M/MB, K/KB, bare number (assume MB), N/A.
+    Multiplies by num_cores — use when squeue %m returns per-core memory.
+    """
+    if not mem_str or mem_str == "N/A":
+        return 0.0
+    s = mem_str.strip().upper()
     try:
-        # Already in GB
-        if mem_str.endswith("G"):
-            value = float(mem_str[:-1]) * num_cores
-            return f"{value:.1f}GB"
-
-        # In MB
-        elif mem_str.endswith("M"):
-            value = float(mem_str[:-1]) * num_cores
-            return f"{value / 1024:.1f}GB"
-
-        # In KB or just number (assume MB)
-        elif mem_str.endswith("K"):
-            value = float(mem_str[:-1]) * num_cores
-            return f"{value / 1024 / 1024:.1f}GB"
-
-        # Plain number (assume MB as Slurm default)
-        else:
-            value = float(mem_str) * num_cores
-            return f"{value / 1024:.1f}GB"
-
+        if s.endswith("GB"):
+            return float(s[:-2]) * num_cores
+        if s.endswith("G"):
+            return float(s[:-1]) * num_cores
+        if s.endswith("MB"):
+            return float(s[:-2]) * num_cores / 1024.0
+        if s.endswith("M"):
+            return float(s[:-1]) * num_cores / 1024.0
+        if s.endswith("KB"):
+            return float(s[:-2]) * num_cores / 1024.0 / 1024.0
+        if s.endswith("K"):
+            return float(s[:-1]) * num_cores / 1024.0 / 1024.0
+        return float(s) * num_cores / 1024.0  # bare number → assume MB
     except (ValueError, IndexError):
-        return mem_str
+        return 0.0
+
+
+def parse_gpu_count_from_tres(tres_str: str) -> int:
+    """Return GPU count from a TRES string. Returns 0 if none found.
+
+    Handles two formats:
+    - Pattern A (colon-delimited, tres_per_node / gres):
+        "gres/gpu:N", "gres/gpu:type:N", "gpu:type:N", "gpu:N"
+        Strips parenthetical suffixes: "gpu:type:10(IDX:0-9)" → 10
+    - Pattern B (equals-delimited, TRES key=value):
+        "cpu=2,mem=16G,gres/gpu=1" — skips "gres/gpu:type=N" entries
+    Accepts comma-separated items in either format.
+    """
+    if not tres_str or tres_str == "N/A":
+        return 0
+    for item in tres_str.split(","):
+        item = item.strip()
+        item_lower = item.lower()
+        # Pattern B: equals-delimited key=value TRES (e.g. "gres/gpu=1")
+        # Skip "gres/gpu:type=N" entries (colon before the equals)
+        if "=" in item and "gpu" in item_lower:
+            key, _, val = item.partition("=")
+            if "gpu" in key.lower() and ":" not in key:
+                try:
+                    return int(val.split("(")[0])
+                except (ValueError, IndexError):
+                    continue
+        # Pattern A: colon-delimited (tres_per_node / gres / gres_used)
+        # Strip parenthetical before splitting — "(IDX:0-9)" contains a colon
+        # e.g. "gpu:l40s:10(IDX:0-9)" → "gpu:l40s:10"
+        if "gpu" in item_lower and ":" in item:
+            clean = item.split("(")[0]
+            parts = clean.split(":")
+            try:
+                return int(parts[-1])
+            except (ValueError, IndexError):
+                continue
+    return 0
 
 
 def parse_account(account: str) -> Dict[str, Optional[str]]:
@@ -541,17 +582,9 @@ def get_account_limits(account: str) -> Optional[Dict[str, Any]]:
                     except ValueError:
                         pass
                 elif key == "mem":
-                    try:
-                        if value.endswith("G"):
-                            parsed_limits["mem_gb"] = float(value[:-1])
-                        elif value.endswith("M"):
-                            parsed_limits["mem_gb"] = float(value[:-1]) / 1024.0
-                        elif value.endswith("K"):
-                            parsed_limits["mem_gb"] = float(value[:-1]) / 1024.0 / 1024.0
-                        else:
-                            parsed_limits["mem_gb"] = float(value) / 1024.0
-                    except ValueError:
-                        pass
+                    gb = parse_memory_to_gb(value)
+                    if gb > 0:
+                        parsed_limits["mem_gb"] = gb
                 elif key == "gres/gpu":
                     try:
                         parsed_limits["gpus"] = int(value)
@@ -632,34 +665,7 @@ def get_account_usage(account: str) -> Optional[Dict[str, Any]]:
             logger.warning(f"Invalid CPU count for job {job_id}: {cpus}")
             cpu_count = 0
 
-        # Parse GPU count from tres_per_node (format: "gpu:type:count" or "gres/gpu:count" or "N/A")
-        gpu_count = 0
-        if tres_per_node and tres_per_node != "N/A":
-            # Handle formats like "gres/gpu:1" or "gpu:a100:2"
-            if "gpu" in tres_per_node.lower():
-                for tres_item in tres_per_node.split(","):
-                    if "gpu" in tres_item.lower():
-                        # Try to extract the count from various formats
-                        if "gres/gpu:" in tres_item:
-                            # Format: gres/gpu:1
-                            try:
-                                gpu_count = int(tres_item.split(":")[-1])
-                            except (ValueError, IndexError):
-                                pass
-                        elif ":" in tres_item:
-                            # Format: gpu:type:count
-                            parts_gpu = tres_item.split(":")
-                            if len(parts_gpu) >= 3:
-                                try:
-                                    gpu_count = int(parts_gpu[2])
-                                except ValueError:
-                                    pass
-                            elif len(parts_gpu) == 2:
-                                try:
-                                    gpu_count = int(parts_gpu[1])
-                                except ValueError:
-                                    pass
-                        break
+        gpu_count = parse_gpu_count_from_tres(tres_per_node)
 
         # Expand nodelist to get unique nodes
         job_nodes = expand_nodelist(job_nodelist)
@@ -715,20 +721,7 @@ def get_account_usage(account: str) -> Optional[Dict[str, Any]]:
         # Parse memory if we haven't gotten it from scontrol
         # Note: squeue %m returns memory PER CORE, so multiply by cpu_count
         if mem_gb == 0.0 and mem and mem != "N/A":
-            mem_str = mem.upper()
-            try:
-                if mem_str.endswith("G"):
-                    mem_gb = float(mem_str[:-1]) * job_data["cpu_count"]
-                elif mem_str.endswith("M"):
-                    mem_gb = float(mem_str[:-1]) * job_data["cpu_count"] / 1024.0
-                elif mem_str.endswith("K"):
-                    mem_gb = float(mem_str[:-1]) * job_data["cpu_count"] / 1024.0 / 1024.0
-                else:
-                    # Assume MB if no unit
-                    mem_gb = float(mem_str) * job_data["cpu_count"] / 1024.0
-            except (ValueError, IndexError):
-                logger.warning(f"Invalid memory format for job {job_id}: {mem}")
-                mem_gb = 0.0
+            mem_gb = parse_memory_to_gb(mem, num_cores=job_data["cpu_count"])
 
         # Add to totals
         total_cpus += job_data["cpu_count"]
@@ -842,23 +835,7 @@ def check_account_capacity(
         except ValueError:
             required_cpus = 0
 
-    required_mem_gb = 0.0
-    mem_str = pending_job.get("mem", "0")
-    if isinstance(mem_str, str) and mem_str != "N/A":
-        mem_str = mem_str.upper()
-        try:
-            if mem_str.endswith("GB"):
-                required_mem_gb = float(mem_str[:-2])
-            elif mem_str.endswith("G"):
-                required_mem_gb = float(mem_str[:-1])
-            elif mem_str.endswith("M"):
-                required_mem_gb = float(mem_str[:-1]) / 1024.0
-            elif mem_str.endswith("K"):
-                required_mem_gb = float(mem_str[:-1]) / 1024.0 / 1024.0
-            else:
-                required_mem_gb = float(mem_str) / 1024.0
-        except (ValueError, IndexError):
-            required_mem_gb = 0.0
+    required_mem_gb = parse_memory_to_gb(pending_job.get("mem", "0"))
 
     required_gpus = pending_job.get("gpus", 0)
     if isinstance(required_gpus, str):
@@ -1057,26 +1034,12 @@ def get_jobs_reqtres(job_ids: List[str]) -> Dict[str, Dict[str, Any]]:
                 exclusive = oversubscribe_value in ("USER", "NO")
             elif field.startswith("ReqTRES="):
                 tres_str = field.split("=", 1)[1]
-                # Parse TRES string like "cpu=240,mem=937.50G,billing=240"
+                gpus = parse_gpu_count_from_tres(tres_str)
                 for item in tres_str.split(","):
-                    if item.startswith("gres/gpu=") and ":" not in item:
-                        try:
-                            gpus = int(item.split("=")[1])
-                        except (ValueError, IndexError):
-                            pass
-                    elif item.startswith("mem="):
-                        try:
-                            mem_str = item.split("=")[1]
-                            if mem_str.endswith("G"):
-                                mem_gb = float(mem_str[:-1])
-                            elif mem_str.endswith("M"):
-                                mem_gb = float(mem_str[:-1]) / 1024.0
-                            elif mem_str.endswith("K"):
-                                mem_gb = float(mem_str[:-1]) / 1024.0 / 1024.0
-                            else:
-                                mem_gb = float(mem_str) / 1024.0
-                        except (ValueError, IndexError):
-                            pass
+                    if item.startswith("mem="):
+                        gb = parse_memory_to_gb(item.split("=")[1])
+                        if gb > 0:
+                            mem_gb = gb
 
         jobs_tres[job_id] = {"gpus": gpus, "mem_gb": mem_gb, "exclusive": exclusive}
 
@@ -1156,23 +1119,7 @@ def get_pending_jobs_with_assocgrpnodelimit(process_grpnodelimit: bool = True) -
             priority_candidate = True
 
         if (matches_criteria or priority_candidate) and "preemptable" not in qos.lower():
-            # Parse GPU count from tres_per_node (format: "gpu:type:count" or "N/A")
-            gpu_count = 0
-            if (
-                tres_per_node
-                and tres_per_node != "N/A"
-                and "gpu:" in tres_per_node.lower()
-            ):
-                # Extract GPU count from TRES string like "gpu:a100:2" or multiple TRES
-                for tres_item in tres_per_node.split(","):
-                    if "gpu:" in tres_item.lower():
-                        parts_gpu = tres_item.split(":")
-                        if len(parts_gpu) >= 3:
-                            try:
-                                gpu_count = int(parts_gpu[2])
-                            except ValueError:
-                                gpu_count = 0
-                        break
+            gpu_count = parse_gpu_count_from_tres(tres_per_node)
 
             # Store candidate job info for later ReqTRES lookup
             candidate_jobs.append(
@@ -1505,30 +1452,12 @@ def get_alloc_tres_batch(job_ids: List[str]) -> Dict[str, Dict[str, any]]:
         for field in line.split():
             if field.startswith("AllocTRES="):
                 tres_str = field.split("=", 1)[1]
-                # Parse TRES string like "cpu=2,mem=16G,node=1,billing=2,gres/gpu=1,gres/gpu:a100=1"
+                result["gpus"] = parse_gpu_count_from_tres(tres_str)
                 for item in tres_str.split(","):
-                    if item.startswith("gres/gpu=") and ":" not in item:
-                        # This is the total GPU count (e.g., "gres/gpu=1")
-                        try:
-                            result["gpus"] = int(item.split("=")[1])
-                        except (ValueError, IndexError):
-                            pass
-                    elif item.startswith("mem="):
-                        # Parse memory (e.g., "mem=16G" or "mem=16000M")
-                        try:
-                            mem_str = item.split("=")[1]
-                            # Convert to GB
-                            if mem_str.endswith("G"):
-                                result["mem_gb"] = float(mem_str[:-1])
-                            elif mem_str.endswith("M"):
-                                result["mem_gb"] = float(mem_str[:-1]) / 1024.0
-                            elif mem_str.endswith("K"):
-                                result["mem_gb"] = float(mem_str[:-1]) / 1024.0 / 1024.0
-                            else:
-                                # Assume MB if no unit
-                                result["mem_gb"] = float(mem_str) / 1024.0
-                        except (ValueError, IndexError):
-                            pass
+                    if item.startswith("mem="):
+                        gb = parse_memory_to_gb(item.split("=")[1])
+                        if gb > 0:
+                            result["mem_gb"] = gb
                 break
 
         jobs_alloc[job_id] = result
@@ -1601,19 +1530,7 @@ def get_preemptable_jobs_on_nodes(nodes: Set[str]) -> List[Dict[str, str]]:
         # Still need to expand nodelist for the job record
         job_nodes = expand_nodelist(job_nodelist)
 
-        # Parse GPU count from tres_per_node (format: "gpu:type:count" or "N/A")
-        gpu_count = 0
-        if tres_per_node and tres_per_node != "N/A" and "gpu:" in tres_per_node.lower():
-            # Extract GPU count from TRES string like "gpu:a100:2" or multiple TRES
-            for tres_item in tres_per_node.split(","):
-                if "gpu:" in tres_item.lower():
-                    parts_gpu = tres_item.split(":")
-                    if len(parts_gpu) >= 3:
-                        try:
-                            gpu_count = int(parts_gpu[2])
-                        except ValueError:
-                            gpu_count = 0
-                    break
+        gpu_count = parse_gpu_count_from_tres(tres_per_node)
 
         # Store job data and track if we need scontrol lookup
         job_data = {
@@ -1749,18 +1666,7 @@ def get_nodes_with_only_preemptable_jobs(partition: str) -> Dict[str, List[Dict[
 
         for node in job_nodes:
             if is_preemptable:
-                # Parse GPU count from tres_per_node
-                gpu_count = 0
-                if tres_per_node and tres_per_node != "N/A" and "gpu:" in tres_per_node.lower():
-                    for tres_item in tres_per_node.split(","):
-                        if "gpu:" in tres_item.lower():
-                            parts_gpu = tres_item.split(":")
-                            if len(parts_gpu) >= 3:
-                                try:
-                                    gpu_count = int(parts_gpu[2])
-                                except ValueError:
-                                    gpu_count = 0
-                            break
+                gpu_count = parse_gpu_count_from_tres(tres_per_node)
 
                 # Calculate memory
                 num_cores = int(cpus) if cpus.isdigit() else 1
@@ -1968,36 +1874,8 @@ def get_node_job_statistics(nodes: Set[str]) -> Dict[str, Dict]:
             total_mem_gb = 0.0
             free_mem_gb = 0.0
 
-        # Parse total GPUs from gres (e.g., "gpu:l40s:10")
-        total_gpus = 0
-        if gres and gres != "(null)" and "gpu:" in gres.lower():
-            for gres_item in gres.split(","):
-                if "gpu:" in gres_item.lower():
-                    gres_parts = gres_item.split(":")
-                    if len(gres_parts) >= 3:
-                        try:
-                            total_gpus = int(gres_parts[2])
-                        except ValueError:
-                            total_gpus = 0
-                    break
-
-        # Parse used/allocated GPUs from gres_used (e.g., "gpu:l40s:10(IDX:0-9)" or "gpu:l40s:0")
-        alloc_gpus = 0
-        if gres_used and gres_used != "(null)" and "gpu:" in gres_used.lower():
-            for gres_item in gres_used.split(","):
-                if "gpu:" in gres_item.lower():
-                    # Extract the number before the parentheses or end of string
-                    # Format: gpu:type:N or gpu:type:N(IDX:...)
-                    gres_parts = gres_item.split(":")
-                    if len(gres_parts) >= 3:
-                        count_part = gres_parts[2].split("(")[
-                            0
-                        ]  # Remove (IDX:...) if present
-                        try:
-                            alloc_gpus = int(count_part)
-                        except ValueError:
-                            alloc_gpus = 0
-                    break
+        total_gpus = parse_gpu_count_from_tres(gres if gres != "(null)" else "")
+        alloc_gpus = parse_gpu_count_from_tres(gres_used if gres_used != "(null)" else "")
 
         free_gpus = max(0, total_gpus - alloc_gpus)
 
@@ -2077,32 +1955,14 @@ def get_node_job_statistics(nodes: Set[str]) -> Dict[str, Dict]:
         # Expand nodelist to get all nodes this job is running on
         job_nodes = expand_nodelist(job_nodelist)
 
-        # Parse GPU count from tres_per_node
-        gpu_count = 0
-        if tres_per_node and tres_per_node != "N/A" and "gpu:" in tres_per_node.lower():
-            for tres_item in tres_per_node.split(","):
-                if "gpu:" in tres_item.lower():
-                    parts_gpu = tres_item.split(":")
-                    if len(parts_gpu) >= 3:
-                        try:
-                            gpu_count = int(parts_gpu[2])
-                        except ValueError:
-                            gpu_count = 0
-                    break
+        gpu_count = parse_gpu_count_from_tres(tres_per_node)
 
-        # Convert memory to GB
-        # Note: squeue %m returns memory per core, so multiply by number of cores
-        mem_gb = 0.0
+        # squeue %m returns memory per core, so multiply by number of cores
         try:
             cpus_int = int(cpus)
         except ValueError:
             cpus_int = 1
-        mem_converted = convert_memory_to_gb(mem, cpus_int)
-        if mem_converted and mem_converted != "N/A":
-            try:
-                mem_gb = float(mem_converted.replace("GB", ""))
-            except (ValueError, AttributeError):
-                mem_gb = 0.0
+        mem_gb = parse_memory_to_gb(mem, num_cores=cpus_int)
 
 
 
@@ -2157,35 +2017,14 @@ def get_node_job_statistics(nodes: Set[str]) -> Dict[str, Dict]:
                 for field in line.split():
                     if field.startswith("AllocTRES="):
                         tres_str = field.split("=", 1)[1]
+                        gpus = parse_gpu_count_from_tres(tres_str)
+                        if gpus > 0:
+                            job_info_map[job_id]["gpus"] = gpus
                         for item in tres_str.split(","):
-                            if item.startswith("gres/gpu=") and ":" not in item:
-                                try:
-                                    job_info_map[job_id]["gpus"] = int(
-                                        item.split("=")[1]
-                                    )
-                                except (ValueError, IndexError):
-                                    pass
-                            elif item.startswith("mem="):
-                                try:
-                                    mem_str = item.split("=")[1]
-                                    if mem_str.endswith("G"):
-                                        job_info_map[job_id]["mem_gb"] = float(
-                                            mem_str[:-1]
-                                        )
-                                    elif mem_str.endswith("M"):
-                                        job_info_map[job_id]["mem_gb"] = (
-                                            float(mem_str[:-1]) / 1024.0
-                                        )
-                                    elif mem_str.endswith("K"):
-                                        job_info_map[job_id]["mem_gb"] = (
-                                            float(mem_str[:-1]) / 1024.0 / 1024.0
-                                        )
-                                    else:
-                                        job_info_map[job_id]["mem_gb"] = (
-                                            float(mem_str) / 1024.0
-                                        )
-                                except (ValueError, IndexError):
-                                    pass
+                            if item.startswith("mem="):
+                                gb = parse_memory_to_gb(item.split("=")[1])
+                                if gb > 0:
+                                    job_info_map[job_id]["mem_gb"] = gb
                         break
 
     # Now aggregate statistics per node
@@ -4007,19 +3846,7 @@ def filter_pending_jobs_by_account_capacity(
             except (ValueError, TypeError):
                 cpus = 0
 
-            try:
-                mem_str = job.get("mem", "0GB")
-                if isinstance(mem_str, str):
-                    if mem_str.endswith("GB"):
-                        mem_gb = float(mem_str[:-2])
-                    elif mem_str.endswith("MB"):
-                        mem_gb = float(mem_str[:-2]) / 1024.0
-                    else:
-                        mem_gb = 0.0
-                else:
-                    mem_gb = 0.0
-            except (ValueError, TypeError):
-                mem_gb = 0.0
+            mem_gb = parse_memory_to_gb(job.get("mem", "0") if isinstance(job.get("mem"), str) else "0")
 
             try:
                 gpus = int(job.get("gpus", 0))

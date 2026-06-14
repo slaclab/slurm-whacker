@@ -2,13 +2,13 @@
 
 | # | Title | Priority | Status | Branch | PR |
 |---|---|---|---|---|---|
-| [001](todo/001-helper-extraction.md) | Extract shared parsing helpers | 🟠 P1 | ⬜ Open | — | — |
+| [001](todo/001-helper-extraction.md) | Extract shared parsing helpers | 🟠 P1 | ✅ Complete | main | — |
 | [002](todo/002-module-split.md) | Module split | 🟡 P2 | ⬜ Open | — | — |
 | [003](todo/003-slurm-command-error.md) | SlurmCommandError + subprocess timeout | 🟠 P1 | ✅ Complete | main | — |
 | [004](todo/004-test-suite.md) | Automated test suite (pytest) | 🟠 P1 | ✅ Complete | main | — |
 | [005](todo/005-metrics-export.md) | Structured metrics / observability export | 🟡 P2 | ⬜ Open | — | — |
 
-**Summary:** 2 complete · 3 open
+**Summary:** 3 complete · 2 open
 
 ---
 

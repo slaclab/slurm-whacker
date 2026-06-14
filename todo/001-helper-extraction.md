@@ -1,11 +1,11 @@
 # TODO #001 — Extract Shared Parsing Helpers
 
 > **Priority:** 🟠 P1 — High
-> **Status:** ⬜ Open
-> **Branch:** —
+> **Status:** ✅ Complete
+> **Branch:** main
 > **PR:** —
 > **Created:** 2026-06-14
-> **Shipped:** —
+> **Shipped:** 2026-06-14
 
 ---
 
@@ -51,19 +51,32 @@ parse_memory_to_gb(mem_str, num_cores=1)
     └── returns float GB, 0.0 on unparseable
 
 parse_gpu_count_from_tres(tres_str)
-    ├── handles: "gres/gpu:N", "gpu:type:N", "gpu:N", multiple TRES items (comma-sep)
+    ├── handles TWO distinct input formats:
+    │     Pattern A (colon-delimited, tres_per_node / gres fields):
+    │       "gres/gpu:N", "gres/gpu:type:N" → split(":")[-1] for count
+    │       "gpu:type:N" → parts[2]
+    │       "gpu:N" → parts[1]
+    │     Pattern B (equals-delimited, TRES key=value strings):
+    │       "cpu=2,mem=16G,gres/gpu=1" → find key "gres/gpu", value before "="
+    │       skip "gres/gpu:type=N" entries (has colon before "=")
+    ├── strips parenthetical suffixes from count: "10(IDX:0-9)" → 10
+    │   (required for gres_used field in sinfo output)
     ├── returns first GPU count found, 0 if none
     └── returns int
 ```
 
 Callers to update:
 - `parse_memory_to_gb`: `convert_memory_to_gb`, `check_account_capacity`, `get_account_limits`, `get_jobs_reqtres`, `get_alloc_tres_batch`, `filter_pending_jobs_by_account_capacity`, inline in `get_node_job_statistics`
-- `parse_gpu_count_from_tres`: `get_account_usage`, `get_pending_jobs_with_assocgrpnodelimit`, `get_preemptable_jobs_on_nodes`, `get_nodes_with_only_preemptable_jobs`, `get_node_job_statistics`
+- `parse_gpu_count_from_tres` (Pattern A colon sites): `get_account_usage`, `get_pending_jobs_with_assocgrpnodelimit`, `get_preemptable_jobs_on_nodes`, `get_nodes_with_only_preemptable_jobs`, `get_node_job_statistics` (tres_per_node + gres + gres_used)
+- `parse_gpu_count_from_tres` (Pattern B equals sites): `get_account_limits`, `get_jobs_reqtres`, `get_alloc_tres_batch`, `get_node_job_statistics` (AllocTRES)
 
 ### Key Decisions
 
 - Keep `convert_memory_to_gb()` as a thin wrapper around `parse_memory_to_gb` (it formats the result as a string for display) rather than deleting it — it has a different return type and is used in display paths.
 - Canonical memory logic: handle `GB` (two-char) before `G` (one-char) to avoid mis-truncation.
+- `convert_memory_to_gb` error fallback change: currently returns original string on unparseable input; after refactor returns "0.0GB". This is intentional — downstream consumers parse the "GB" suffix and 0 is safer than a garbage string.
+- Single `parse_gpu_count_from_tres` handles both colon- and equals-delimited formats by detecting the delimiter. This avoids two separate functions for what is conceptually the same operation.
+- `gres_used` parenthetical stripping: strip `(...)` suffix from count before int() — required for sinfo `gres_used` field format like `"gpu:l40s:10(IDX:0-9)"`.
 
 ---
 
@@ -109,15 +122,37 @@ Update it to call `parse_memory_to_gb()` internally to avoid a 7th copy.
 - `"16G"` with `num_cores=4` → `64.0` (per-core squeue format)
 
 ### Edge Cases for `parse_gpu_count_from_tres`
-- `"gres/gpu:1"` → `1`
+
+Pattern A (colon-delimited — tres_per_node / gres):
+- `"gres/gpu:1"` → `1` (2-part split, use last segment)
+- `"gres/gpu:a100:2"` → `2` (3-part, last segment)
 - `"gpu:a100:2"` → `2`
 - `"gpu:2"` → `2`
-- `"cpu=4,gres/gpu=2,mem=16G"` (TRES string) → `2`
-- `"N/A"` → `0`
-- `""` → `0`
+- `"gpu:l40s:10(IDX:0-9)"` → `10` (strip parenthetical from count)
+- `"cpu:4,gres/gpu:2"` → `2` (comma-separated, finds first gpu item)
+
+Pattern B (equals-delimited — TRES key=value strings):
+- `"cpu=4,gres/gpu=2,mem=16G"` → `2`
+- `"cpu=4,gres/gpu=2,gres/gpu:a100=1"` → `2` (skip entries with colon before =)
 - `"cpu=4,mem=16G"` (no GPU) → `0`
 
+Both patterns:
+- `"N/A"` → `0`
+- `""` → `0`
+
 ---
+
+## Pre-implementation Safety Review (Opus, 2026-06-14)
+
+Full audit of all copy-paste sites against the canonical spec. Three issues found and resolved:
+
+1. **GPU parsing has two formats** — Pattern A (colon-delimited, tres_per_node/gres) and Pattern B (equals-delimited, TRES key=value). Original spec only described Pattern A. Spec updated; single canonical function now handles both by detecting delimiter. Affects `get_account_limits`, `get_jobs_reqtres`, `get_alloc_tres_batch`, `get_node_job_statistics` AllocTRES.
+
+2. **`gres_used` parenthetical suffix** — `get_node_job_statistics` parses `gres_used` strings like `"gpu:l40s:10(IDX:0-9)"`. Without stripping `(IDX:...)`, `int()` would fail and return 0. Canonical spec updated to strip parenthetical suffixes. Test case added.
+
+3. **`convert_memory_to_gb` error fallback** — Current code returns original garbage string on unparseable input; canonical wrapper will return "0.0GB". Intentional: downstream consumers parse the "GB" suffix and 0 is safer than a garbage string. Documented as an explicit design decision.
+
+Simplification sites 2–5 (Pattern A) currently miss `gres/gpu:N` (2-part split) — they silently return 0. Replacing with canonical is an improvement, not a regression.
 
 ## Problems & Solutions
 

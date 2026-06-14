@@ -239,3 +239,50 @@ def test_format_account_user(kwargs, expected):
 ])
 def test_format_partition_qos(kwargs, expected):
     assert kjp.format_partition_qos(**kwargs) == expected
+
+
+# ---------------------------------------------------------------------------
+# parse_memory_to_gb
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("mem_str,num_cores,expected", [
+    ("16G",       1, 16.0),
+    ("16GB",      1, 16.0),   # two-char suffix
+    ("16384M",    1, 16.0),
+    ("16384MB",   1, 16.0),   # two-char suffix
+    ("16777216K", 1, 16.0),
+    ("16777216KB",1, 16.0),   # two-char suffix
+    ("16384",     1, 16.0),   # bare number → assume MB
+    ("N/A",       1, 0.0),
+    ("",          1, 0.0),
+    ("16G",       4, 64.0),   # per-core squeue format
+    ("4096M",     4, 16.0),   # per-core MB
+    ("garbage",   1, 0.0),
+    ("937.50G",   1, 937.5),  # float suffix (scontrol ReqTRES format)
+])
+def test_parse_memory_to_gb(mem_str, num_cores, expected):
+    assert kjp.parse_memory_to_gb(mem_str, num_cores) == pytest.approx(expected, abs=0.01)
+
+
+# ---------------------------------------------------------------------------
+# parse_gpu_count_from_tres
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("tres_str,expected", [
+    # Pattern A — colon-delimited (tres_per_node / gres fields)
+    ("gres/gpu:1",               1),   # 2-part, last segment
+    ("gres/gpu:a100:2",          2),   # 3-part, last segment
+    ("gpu:a100:2",               2),
+    ("gpu:2",                    2),
+    ("gpu:l40s:10(IDX:0-9)",    10),   # parenthetical in count
+    ("cpu:4,gres/gpu:3",         3),   # comma-separated, finds gpu item
+    # Pattern B — equals-delimited (TRES key=value strings)
+    ("cpu=4,gres/gpu=2,mem=16G", 2),
+    ("cpu=4,gres/gpu=2,gres/gpu:a100=1", 2),  # skip entries with colon before =
+    ("cpu=4,mem=16G",            0),   # no GPU
+    # Both patterns
+    ("N/A",                      0),
+    ("",                         0),
+])
+def test_parse_gpu_count_from_tres(tres_str, expected):
+    assert kjp.parse_gpu_count_from_tres(tres_str) == expected
