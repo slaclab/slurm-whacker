@@ -5,6 +5,21 @@ from loguru import logger
 VERBOSITY = 0
 
 
+def is_verbose() -> bool:
+    """Return True when verbosity >= 1 (tables and summaries visible)."""
+    return VERBOSITY >= 1
+
+
+def is_debug() -> bool:
+    """Return True when verbosity >= 2 (detailed analysis logs visible)."""
+    return VERBOSITY >= 2
+
+
+def is_trace() -> bool:
+    """Return True when verbosity >= 3 (command execution logs visible)."""
+    return VERBOSITY >= 3
+
+
 def verbose_log(message: str) -> None:
     """Log at DEBUG level for high-level verbose output (-v). Visible at verbosity >= 1."""
     if VERBOSITY >= 1:

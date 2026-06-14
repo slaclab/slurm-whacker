@@ -4,8 +4,7 @@ from typing import Any, Dict, List
 from loguru import logger
 
 from helpers import parse_account
-import logging_utils
-from logging_utils import verbose_log, debug_log, trace_log
+from logging_utils import is_verbose, verbose_log, debug_log, trace_log
 from display.formatting import format_account_user
 from display.tables import display_facility_node_analysis
 
@@ -87,7 +86,7 @@ def process_facility(
                 node_to_preemptable_jobs[node] = []
             node_to_preemptable_jobs[node].append(job)
 
-    if facility_nodes and logging_utils.VERBOSITY >= 1:
+    if facility_nodes and is_verbose():
         nodes_by_partition: Dict[str, set] = {}
         for job in facility_preemptable:
             partition = job.get("partition", "unknown")

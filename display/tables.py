@@ -5,8 +5,7 @@ from typing import Any, Dict, List, Optional
 from loguru import logger
 
 from helpers import parse_account, parse_job_array_count
-import logging_utils
-from logging_utils import verbose_log, debug_log, trace_log
+from logging_utils import is_verbose, verbose_log, debug_log, trace_log
 from display.formatting import format_job_scope, format_account_user, format_partition_qos
 
 
@@ -50,7 +49,7 @@ def display_table(
     separator_char: str = "=",
 ) -> None:
     """Display data in a formatted table (only shown at verbosity >= 1)."""
-    if logging_utils.VERBOSITY < 1:
+    if not is_verbose():
         return
 
     log_func = logger.debug
@@ -106,7 +105,7 @@ def display_node_job_statistics(node_stats: Dict[str, Dict]) -> None:
         f"non_preempt_jobs={total_non_preempt_jobs}"
     )
 
-    if logging_utils.VERBOSITY < 1:
+    if not is_verbose():
         return
 
     verbose_log("")
@@ -218,7 +217,7 @@ def display_pending_jobs_summary(pending_jobs: List[Dict]) -> None:
         total_mem_gb += mem_gb * job_count
         total_gpus += gpus * job_count
 
-    if logging_utils.VERBOSITY < 1:
+    if not is_verbose():
         return
 
     verbose_log("")
@@ -287,7 +286,7 @@ def display_all_jobs_with_status(sorted_jobs: List[Dict], jobs_to_terminate: Lis
         f"to_preserve={len(sorted_jobs) - len(jobs_to_terminate)}"
     )
 
-    if logging_utils.VERBOSITY < 1:
+    if not is_verbose():
         return
 
     verbose_log("=" * 70)
@@ -338,7 +337,7 @@ def display_facility_node_analysis(facility: str, distribution: Dict[str, Any]) 
         f"fragmentation={fragmentation:.2f}"
     )
 
-    if logging_utils.VERBOSITY < 1:
+    if not is_verbose():
         return
 
     if fragmentation > 0.3:
@@ -399,7 +398,7 @@ def display_summary(account_results: List[Dict]) -> None:
         f"accounts_with_kills={accounts_with_kills} accounts_at_limit={accounts_at_limit}"
     )
 
-    if logging_utils.VERBOSITY < 1:
+    if not is_verbose():
         return
 
     verbose_log("")
@@ -441,7 +440,7 @@ def display_consolidated_preemptable_jobs(account_results: List[Dict]) -> None:
         f"preserved={len(all_jobs) - len(jobs_to_kill_ids)}"
     )
 
-    if logging_utils.VERBOSITY < 1:
+    if not is_verbose():
         return
 
     verbose_log("")
