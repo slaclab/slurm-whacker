@@ -15,7 +15,7 @@ Options:
 
 import time
 from collections import defaultdict
-from typing import Any, Dict, List, Optional, Set
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 import click
 from loguru import logger
@@ -46,7 +46,7 @@ from slurm.jobs import (  # noqa: F401
     get_jobs_reqtres, get_alloc_tres_batch, get_alloc_tres_from_scontrol,
     get_pending_jobs_with_assocgrpnodelimit, get_nodes_by_account,
     get_preemptable_jobs_on_nodes, get_nodes_with_only_preemptable_jobs,
-    get_partition_counts,
+    get_partition_counts, clear_scontrol_cache,
 )
 from analysis.resources import (  # noqa: F401
     parse_tres_value, sort_jobs_by_priority, group_jobs_by_partition,
@@ -63,8 +63,15 @@ from analysis.facilities import (  # noqa: F401
 
 def filter_pending_jobs_by_account_capacity(
     pending_jobs_by_account: Dict[str, List[Dict[str, Any]]]
-) -> Dict[str, List[Dict[str, Any]]]:
-    """Filter pending jobs to only those whose accounts have remaining capacity."""
+) -> Tuple[Dict[str, List[Dict[str, Any]]], Dict[str, Dict]]:
+    """Filter pending jobs to only those whose accounts have remaining capacity.
+
+    Returns:
+        (jobs_with_capacity_by_account, account_capacity_cache)
+        account_capacity_cache maps account -> check_account_capacity() result dict,
+        containing "limits" and "usage" keys for reuse by process_account.
+        Paused-facility accounts are NOT included in the cache.
+    """
     trace_log("Checking account capacity for pending jobs...")
 
     jobs_with_capacity_by_account = {}
@@ -258,7 +265,7 @@ def filter_pending_jobs_by_account_capacity(
     if not jobs_with_capacity_by_account:
         logger.info("no_actionable_jobs reason=all_pending_jobs_at_account_limits")
 
-    return jobs_with_capacity_by_account
+    return jobs_with_capacity_by_account, account_capacity_cache
 
 
 def get_nodes_for_pending_jobs(
@@ -336,11 +343,17 @@ def process_account(
     pending_jobs: List[Dict[str, Any]],
     preemptable_jobs: List[Dict[str, Any]],
     node_mem_info: Dict[str, Dict[str, float]],
+    limits: Optional[Dict[str, Any]] = None,
+    usage: Optional[Dict[str, Any]] = None,
 ) -> Dict:
-    """Process a single account: determine which preemptable jobs to terminate."""
+    """Process a single account: determine which preemptable jobs to terminate.
+
+    limits and usage may be supplied from the capacity_cache to avoid re-fetching
+    data already retrieved during filter_pending_jobs_by_account_capacity.
+    """
     verbose_log(f"Processing account: {account} with {len(pending_jobs)} pending jobs")
 
-    account_limits = get_account_limits(account)
+    account_limits = limits if limits is not None else get_account_limits(account)
     if not account_limits:
         logger.warning(f"Could not retrieve limits for account: {account}")
         return {
@@ -354,7 +367,7 @@ def process_account(
             "usage": None,
         }
 
-    account_usage = get_account_usage(account)
+    account_usage = usage if usage is not None else get_account_usage(account)
     if not account_usage:
         trace_log(f"No current usage for account: {account}")
         account_usage = {
@@ -509,6 +522,7 @@ def process_accounts(
     pending_jobs_by_account: Dict[str, List[Dict[str, Any]]],
     preemptable_jobs: List[Dict[str, Any]],
     node_mem_info: Dict[str, Dict[str, float]],
+    capacity_cache: Optional[Dict[str, Dict]] = None,
 ) -> List[Dict]:
     """Process each account independently and return list of results."""
     accounts = sorted(pending_jobs_by_account.keys())
@@ -516,11 +530,14 @@ def process_accounts(
 
     account_results = []
     for account in accounts:
+        cached = capacity_cache.get(account, {}) if capacity_cache else {}
         result = process_account(
             account,
             pending_jobs_by_account[account],
             preemptable_jobs,
             node_mem_info if node_mem_info else {},
+            limits=cached.get("limits"),
+            usage=cached.get("usage"),
         )
         account_results.append(result)
 
@@ -777,6 +794,8 @@ def _run_once_inner(
     max_jobs_to_terminate: int,
     start_time: float,
 ):
+    clear_scontrol_cache()
+
     from slurm.nodes import HAS_HOSTLIST
     if not HAS_HOSTLIST:
         verbose_log("Using scontrol for nodelist expansion (consider installing 'python-hostlist' for better performance)")
@@ -789,7 +808,7 @@ def _run_once_inner(
         logger.info(f"slurm_whacker_complete status=no_pending_jobs elapsed={elapsed:.2f}s")
         return
 
-    pending_jobs_by_account = filter_pending_jobs_by_account_capacity(pending_jobs_by_account)
+    pending_jobs_by_account, capacity_cache = filter_pending_jobs_by_account_capacity(pending_jobs_by_account)
     if not pending_jobs_by_account:
         elapsed = time.time() - start_time
         logger.info(f"slurm_whacker_complete status=no_actionable_jobs elapsed={elapsed:.2f}s")
@@ -835,7 +854,8 @@ def _run_once_inner(
                     all_nodes.update(nodes)
                 node_mem_info = get_node_memory_info(all_nodes)
 
-                account_results = process_accounts(dict(non_exclusive_jobs_by_account), preemptable_jobs, node_mem_info)
+                account_results = process_accounts(dict(non_exclusive_jobs_by_account), preemptable_jobs, node_mem_info,
+                                                   capacity_cache=capacity_cache)
 
     for account, jobs_to_terminate in exclusive_jobs_to_terminate.items():
         existing_result = next((r for r in account_results if r["account"] == account), None)

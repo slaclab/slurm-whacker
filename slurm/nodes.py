@@ -252,42 +252,27 @@ def get_node_job_statistics(nodes: Set[str]) -> Dict[str, Dict]:
             jobs_needing_lookup.append(job_id)
 
     if jobs_needing_lookup:
-        from slurm.jobs import get_alloc_tres_batch
-        cmd2 = ["scontrol", "show", "job", "-o"]
-        scontrol_out = run_command(cmd2)
-
-        if scontrol_out:
-            lookup_set = set(jobs_needing_lookup)
-            for line in scontrol_out.split("\n"):
-                if not line.strip():
-                    continue
-                job_id = None
-                job_state = None
-                for field in line.split():
-                    if field.startswith("JobId="):
-                        job_id = field.split("=", 1)[1]
-                    elif field.startswith("JobState="):
-                        job_state = field.split("=", 1)[1]
-                    if job_id and job_state:
-                        break
-
-                if not job_id or job_id not in lookup_set or job_state != "RUNNING":
-                    continue
-                if job_id not in job_info_map:
-                    continue
-
-                for field in line.split():
-                    if field.startswith("AllocTRES="):
-                        tres_str = field.split("=", 1)[1]
-                        gpus = parse_gpu_count_from_tres(tres_str)
-                        if gpus > 0:
-                            job_info_map[job_id]["gpus"] = gpus
-                        for item in tres_str.split(","):
-                            if item.startswith("mem="):
-                                gb = parse_memory_to_gb(item.split("=")[1])
-                                if gb > 0:
-                                    job_info_map[job_id]["mem_gb"] = gb
-                        break
+        from slurm.jobs import _get_scontrol_jobs
+        all_jobs = _get_scontrol_jobs()
+        lookup_set = set(jobs_needing_lookup)
+        for job_id in lookup_set:
+            if job_id not in job_info_map:
+                continue
+            fields = all_jobs.get(job_id)
+            if not fields:
+                continue
+            if fields.get("JobState") != "RUNNING":
+                continue
+            tres_str = fields.get("AllocTRES", "")
+            if tres_str:
+                gpus = parse_gpu_count_from_tres(tres_str)
+                if gpus > 0:
+                    job_info_map[job_id]["gpus"] = gpus
+                for item in tres_str.split(","):
+                    if item.startswith("mem="):
+                        gb = parse_memory_to_gb(item.split("=")[1])
+                        if gb > 0:
+                            job_info_map[job_id]["mem_gb"] = gb
 
     for job_id, job_info in job_info_map.items():
         job_nodes = job_info["nodes"]

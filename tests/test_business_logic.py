@@ -414,11 +414,11 @@ class TestFacilityPause:
              patch.object(kjp, "check_account_capacity", return_value={"has_capacity": True}),\
              patch.object(kjp, "get_account_limits",     return_value=account_limits(cpus=240)),\
              patch.object(kjp, "get_account_usage",      return_value=account_usage(cpus=200)):
-            result = kjp.filter_pending_jobs_by_account_capacity(
+            jobs, cache = kjp.filter_pending_jobs_by_account_capacity(
                 {self.ACCOUNT: self.PENDING}
             )
         # Paused facility: no accounts pass through to actionable
-        assert result == {}, \
+        assert jobs == {}, \
             "Paused facilities must produce no actionable pending jobs"
 
 

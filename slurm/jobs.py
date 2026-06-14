@@ -12,49 +12,98 @@ from logging_utils import trace_log
 from slurm.commands import run_command
 from slurm.nodes import expand_nodelist
 
+# ---------------------------------------------------------------------------
+# Cycle-scoped scontrol job cache (#006)
+# ---------------------------------------------------------------------------
+# `scontrol show job -o` dumps every job on the cluster and is expensive
+# (2-10s on a loaded cluster). Multiple callers within one _run_once_inner
+# need different fields from the same output. This cache ensures the
+# subprocess fires exactly once per cycle.
+#
+# Keys are job_id strings; values are dicts mapping each bare field name
+# (left of first `=`) to its raw string value (right of first `=`).
+# e.g. {"12345": {"JobId": "12345", "AllocTRES": "cpu=48,mem=30G", ...}}
+#
+# An empty result ({}) is NOT treated as a cache hit so that a temporarily
+# empty cluster does not permanently suppress the fetch within a cycle.
+_scontrol_jobs_cache: Dict[str, Dict[str, str]] = {}
+
+
+def clear_scontrol_cache() -> None:
+    """Clear the cycle-scoped scontrol job cache.
+
+    Must be called at the top of _run_once_inner() and by the test fixture.
+    """
+    global _scontrol_jobs_cache
+    _scontrol_jobs_cache = {}
+
+
+def _get_scontrol_jobs() -> Dict[str, Dict[str, str]]:
+    """Return scontrol show job -o output as a dict keyed by job_id.
+
+    Populates _scontrol_jobs_cache on first call within a cycle; subsequent
+    calls return the cached result without a subprocess invocation.
+
+    An empty cluster response ({}) is not cached as a hit — each call
+    re-fetches until a non-empty result is stored.
+
+    Returns:
+        Dict[job_id, Dict[field_name, raw_value]] — all fields from every
+        job's output line. TRES strings (containing `=`) are stored whole,
+        e.g. {"AllocTRES": "cpu=48,mem=30G,gres/gpu=2"}.
+        Returns {} if scontrol produces no output.
+    """
+    global _scontrol_jobs_cache
+    if _scontrol_jobs_cache:
+        return _scontrol_jobs_cache
+
+    output = run_command(["scontrol", "show", "job", "-o"])
+    if not output:
+        return {}
+
+    result: Dict[str, Dict[str, str]] = {}
+    for line in output.split("\n"):
+        if not line.strip():
+            continue
+        fields: Dict[str, str] = {}
+        job_id: Optional[str] = None
+        for token in line.split():
+            if "=" in token:
+                key, _, val = token.partition("=")
+                fields[key] = val
+                if key == "JobId":
+                    job_id = val
+        if job_id:
+            result[job_id] = fields
+
+    _scontrol_jobs_cache = result
+    return result
+
 
 def get_jobs_reqtres(job_ids: List[str]) -> Dict[str, Dict[str, Any]]:
     """Get ReqTRES (requested resources + exclusivity) for a list of job IDs."""
-    jobs_tres = {}
+    jobs_tres: Dict[str, Dict[str, Any]] = {}
     if not job_ids:
         return jobs_tres
 
     requested_job_ids = set(job_ids)
-    cmd = ["scontrol", "show", "job", "-o"]
-    output = run_command(cmd)
+    all_jobs = _get_scontrol_jobs()
 
-    if not output:
-        return {job_id: {"gpus": 0, "mem_gb": 0.0, "exclusive": False} for job_id in job_ids}
-
-    for line in output.split("\n"):
-        if not line.strip():
+    for job_id in requested_job_ids:
+        fields = all_jobs.get(job_id)
+        if not fields:
             continue
-
-        job_id = None
-        for field in line.split():
-            if field.startswith("JobId="):
-                job_id = field.split("=", 1)[1]
-                break
-
-        if not job_id or job_id not in requested_job_ids:
-            continue
-
         mem_gb = 0.0
         gpus = 0
-        exclusive = False
-
-        for field in line.split():
-            if field.startswith("OverSubscribe="):
-                exclusive = field.split("=", 1)[1] in ("USER", "NO")
-            elif field.startswith("ReqTRES="):
-                tres_str = field.split("=", 1)[1]
-                gpus = parse_gpu_count_from_tres(tres_str)
-                for item in tres_str.split(","):
-                    if item.startswith("mem="):
-                        gb = parse_memory_to_gb(item.split("=")[1])
-                        if gb > 0:
-                            mem_gb = gb
-
+        exclusive = fields.get("OverSubscribe", "") in ("USER", "NO")
+        tres_str = fields.get("ReqTRES", "")
+        if tres_str:
+            gpus = parse_gpu_count_from_tres(tres_str)
+            for item in tres_str.split(","):
+                if item.startswith("mem="):
+                    gb = parse_memory_to_gb(item.split("=")[1])
+                    if gb > 0:
+                        mem_gb = gb
         jobs_tres[job_id] = {"gpus": gpus, "mem_gb": mem_gb, "exclusive": exclusive}
 
     for job_id in job_ids:
@@ -65,44 +114,27 @@ def get_jobs_reqtres(job_ids: List[str]) -> Dict[str, Dict[str, Any]]:
 
 
 def get_alloc_tres_batch(job_ids: List[str]) -> Dict[str, Dict[str, Any]]:
-    """Get AllocTRES (allocated resources) for a list of job IDs in a single scontrol call."""
-    jobs_alloc = {}
+    """Get AllocTRES (allocated resources) for a list of job IDs."""
+    jobs_alloc: Dict[str, Dict[str, Any]] = {}
     if not job_ids:
         return jobs_alloc
 
     requested_job_ids = set(job_ids)
-    cmd = ["scontrol", "show", "job", "-o"]
-    output = run_command(cmd)
+    all_jobs = _get_scontrol_jobs()
 
-    if not output:
-        return {job_id: {"gpus": 0, "mem_gb": 0.0} for job_id in job_ids}
-
-    for line in output.split("\n"):
-        if not line.strip():
+    for job_id in requested_job_ids:
+        fields = all_jobs.get(job_id)
+        if not fields:
             continue
-
-        job_id = None
-        for field in line.split():
-            if field.startswith("JobId="):
-                job_id = field.split("=", 1)[1]
-                break
-
-        if not job_id or job_id not in requested_job_ids:
-            continue
-
-        result = {"gpus": 0, "mem_gb": 0.0}
-
-        for field in line.split():
-            if field.startswith("AllocTRES="):
-                tres_str = field.split("=", 1)[1]
-                result["gpus"] = parse_gpu_count_from_tres(tres_str)
-                for item in tres_str.split(","):
-                    if item.startswith("mem="):
-                        gb = parse_memory_to_gb(item.split("=")[1])
-                        if gb > 0:
-                            result["mem_gb"] = gb
-                break
-
+        result: Dict[str, Any] = {"gpus": 0, "mem_gb": 0.0}
+        tres_str = fields.get("AllocTRES", "")
+        if tres_str:
+            result["gpus"] = parse_gpu_count_from_tres(tres_str)
+            for item in tres_str.split(","):
+                if item.startswith("mem="):
+                    gb = parse_memory_to_gb(item.split("=")[1])
+                    if gb > 0:
+                        result["mem_gb"] = gb
         jobs_alloc[job_id] = result
 
     for job_id in job_ids:

@@ -7,6 +7,7 @@ import pytest
 import kill_preemptable_jobs as kjp
 import logging_utils
 import slurm.nodes as slurm_nodes
+import slurm.jobs as slurm_jobs
 from loguru import logger
 
 
@@ -15,10 +16,12 @@ def reset_global_state():
     """Reset module-level mutable state before and after each test."""
     logging_utils.VERBOSITY = 0
     slurm_nodes._nodelist_cache.clear()
+    slurm_jobs.clear_scontrol_cache()
     logger.disable("kill_preemptable_jobs")
     yield
     logging_utils.VERBOSITY = 0
     slurm_nodes._nodelist_cache.clear()
+    slurm_jobs.clear_scontrol_cache()
     logger.enable("kill_preemptable_jobs")
 
 
