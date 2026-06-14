@@ -287,3 +287,50 @@ def test_parse_memory_to_gb(mem_str, num_cores, expected):
 ])
 def test_parse_gpu_count_from_tres(tres_str, expected):
     assert kjp.parse_gpu_count_from_tres(tres_str) == expected
+
+
+# ---------------------------------------------------------------------------
+# parse_account precomputation in sort_jobs_by_priority (#010)
+# ---------------------------------------------------------------------------
+
+from unittest.mock import patch as _patch
+from helpers import parse_account as _real_parse_account
+
+
+def test_sort_jobs_by_priority_parse_account_called_once_per_unique_account():
+    """parse_account should be called exactly once per unique account string."""
+    jobs = [
+        {"job_id": "1", "priority": "3", "account": "fac:repo1@c"},
+        {"job_id": "2", "priority": "1", "account": "fac:repo1@c"},  # duplicate
+        {"job_id": "3", "priority": "2", "account": "fac:repo1@c"},  # duplicate
+        {"job_id": "4", "priority": "5", "account": "fac:repo2@c"},
+        {"job_id": "5", "priority": "4", "account": "fac:repo2@c"},  # duplicate
+    ]
+    with _patch("analysis.resources.parse_account", wraps=_real_parse_account) as mock_pa:
+        result = kjp.sort_jobs_by_priority(jobs)
+    # 5 jobs but only 2 unique account strings
+    assert mock_pa.call_count == 2
+    # sort order still correct
+    assert [j["priority"] for j in result] == ["1", "2", "3", "4", "5"]
+
+
+def test_sort_jobs_by_priority_all_same_account_parsed_once():
+    """With N jobs sharing one account, parse_account called exactly once."""
+    jobs = [
+        {"job_id": str(i), "priority": str(i), "account": "fac:repo@c"}
+        for i in [5, 1, 3]
+    ]
+    with _patch("analysis.resources.parse_account", wraps=_real_parse_account) as mock_pa:
+        result = kjp.sort_jobs_by_priority(jobs)
+    assert mock_pa.call_count == 1
+    assert [j["priority"] for j in result] == ["1", "3", "5"]
+
+
+def test_sort_jobs_by_priority_missing_account_key_no_error():
+    """Jobs without 'account' key fall back to '' safely — no KeyError."""
+    jobs = [
+        {"job_id": "1", "priority": "2"},
+        {"job_id": "2", "priority": "1"},
+    ]
+    result = kjp.sort_jobs_by_priority(jobs)
+    assert [j["priority"] for j in result] == ["1", "2"]

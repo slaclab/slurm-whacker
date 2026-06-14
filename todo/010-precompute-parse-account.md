@@ -1,11 +1,11 @@
 # TODO #010 — Precompute parse_account in sort key functions
 
 > **Priority:** 🟢 P3 — Low
-> **Status:** ⬜ Open
-> **Branch:** —
+> **Status:** ✅ Complete
+> **Branch:** main
 > **PR:** —
 > **Created:** 2026-06-14
-> **Shipped:** —
+> **Shipped:** 2026-06-14
 
 ---
 

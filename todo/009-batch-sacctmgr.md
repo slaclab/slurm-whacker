@@ -1,11 +1,11 @@
 # TODO #009 — Batch sacctmgr account limits into one call
 
 > **Priority:** 🟡 P2 — Medium
-> **Status:** ⬜ Open
-> **Branch:** —
+> **Status:** ✅ Complete
+> **Branch:** main
 > **PR:** —
 > **Created:** 2026-06-14
-> **Shipped:** —
+> **Shipped:** 2026-06-14
 
 ---
 

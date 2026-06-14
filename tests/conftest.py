@@ -8,6 +8,7 @@ import kill_preemptable_jobs as kjp
 import logging_utils
 import slurm.nodes as slurm_nodes
 import slurm.jobs as slurm_jobs
+import slurm.accounts as slurm_accounts
 from loguru import logger
 
 
@@ -17,11 +18,13 @@ def reset_global_state():
     logging_utils.VERBOSITY = 0
     slurm_nodes._nodelist_cache.clear()
     slurm_jobs.clear_scontrol_cache()
+    slurm_accounts.clear_sacctmgr_cache()
     logger.disable("kill_preemptable_jobs")
     yield
     logging_utils.VERBOSITY = 0
     slurm_nodes._nodelist_cache.clear()
     slurm_jobs.clear_scontrol_cache()
+    slurm_accounts.clear_sacctmgr_cache()
     logger.enable("kill_preemptable_jobs")
 
 

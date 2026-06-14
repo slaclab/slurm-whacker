@@ -10,11 +10,11 @@
 | [006](todo/006-scontrol-cache.md) | Cache `scontrol show job -o` per cycle | 🟠 P1 | ✅ Complete | main | — |
 | [007](todo/007-cache-limits-usage.md) | Pass cached account limits/usage into process_account | 🟠 P1 | ✅ Complete | main | — |
 | [008](todo/008-batch-account-usage.md) | Batch account usage into one squeue call | 🟡 P2 | ⬜ Open | — | — |
-| [009](todo/009-batch-sacctmgr.md) | Batch sacctmgr account limits into one call | 🟡 P2 | ⬜ Open | — | — |
-| [010](todo/010-precompute-parse-account.md) | Precompute parse_account in sort key functions | 🟢 P3 | ⬜ Open | — | — |
+| [009](todo/009-batch-sacctmgr.md) | Batch sacctmgr account limits into one call | 🟡 P2 | ✅ Complete | main | — |
+| [010](todo/010-precompute-parse-account.md) | Precompute parse_account in sort key functions | 🟢 P3 | ✅ Complete | main | — |
 | [011](todo/011-reuse-jobs-by-node.md) | Reuse jobs_by_node between calculate and select | 🟢 P3 | ⬜ Open | — | — |
 
-**Summary:** 6 complete · 5 open
+**Summary:** 8 complete · 3 open
 
 ---
 

@@ -30,12 +30,22 @@ def parse_tres_value(tres_str: str, is_memory: bool = False) -> float:
 
 def sort_jobs_by_priority(jobs: List[Dict[str, str]]) -> List[Dict[str, str]]:
     """Sort jobs by priority ascending (lowest first), preferring 'default' repo at equal priority."""
+    # Precompute once per unique account string — parse_account uses a regex
+    # and dict construction; most clusters have many jobs sharing few accounts.
+    # Use a set to deduplicate before calling parse_account, so it fires exactly
+    # once per unique string regardless of how many jobs share the same account.
+    account_cache: Dict[str, Dict] = {
+        acct: parse_account(acct)
+        for acct in {job.get("account", "") for job in jobs}
+    }
+
     def get_sort_key(job):
         try:
             priority = int(job["priority"])
         except (ValueError, KeyError):
             priority = float("inf")
-        parsed = parse_account(job.get("account", ""))
+        # account_cache captured from enclosing scope — no closure-over-loop hazard
+        parsed = account_cache[job.get("account", "")]
         is_default = 0 if parsed.get("repo") == "default" else 1
         return (priority, is_default)
 
@@ -143,6 +153,13 @@ def calculate_minimum_jobs_needed(
             f"Free: {max_free_mem:.1f}GB (max) | Need to free: {mem_needed_from_jobs:.1f}GB"
         )
 
+        # Precompute outside the per-node loop — multi-node jobs would otherwise
+        # trigger parse_account once per node they appear on.
+        account_cache: Dict[str, Dict] = {
+            acct: parse_account(acct)
+            for acct in {job.get("account", "") for job in terminatable_jobs}
+        }
+
         for node_name in sorted(jobs_by_node.keys()):
             if node_name not in node_mem_info:
                 continue
@@ -153,7 +170,7 @@ def calculate_minimum_jobs_needed(
                 node_jobs,
                 key=lambda j: (
                     int(j.get("priority", 0)),
-                    "default" not in parse_account(j.get("account", ""))["repo"].lower(),
+                    "default" not in account_cache[j.get("account", "")]["repo"].lower(),
                 ),
             )
 
@@ -493,6 +510,12 @@ def select_jobs_to_terminate(
         best_single_node_jobs = []
         min_jobs_on_single_node = float("inf")
 
+        # Precompute outside the per-node loop — same rationale as calculate_minimum
+        account_cache: Dict[str, Dict] = {
+            acct: parse_account(acct)
+            for acct in {job.get("account", "") for job in sorted_jobs}
+        }
+
         for node, node_jobs in jobs_by_node.items():
             seen = set()
             unique_node_jobs = []
@@ -505,7 +528,7 @@ def select_jobs_to_terminate(
                 unique_node_jobs,
                 key=lambda j: (
                     float(j.get("priority", "0")),
-                    0 if parse_account(j.get("account", "")).get("repo") == "default" else 1,
+                    0 if account_cache[j.get("account", "")].get("repo") == "default" else 1,
                 ),
             )
 

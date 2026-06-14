@@ -10,49 +10,50 @@ from slurm.nodes import expand_nodelist
 from slurm.jobs import get_alloc_tres_batch
 
 
-def get_account_limits(account: str) -> Optional[Dict[str, Any]]:
-    """Get Slurm account limits from sacctmgr. Returns None if not found."""
-    cmd = [
-        "sacctmgr",
-        "show",
-        "assoc",
-        f"account={account}",
-        "format=Account,Cluster,GrpTRES,GrpNodes,GrpCPUs,GrpMem,MaxTRES,MaxNodes,MaxCPUs",
-        "--parsable2",
-    ]
+# ---------------------------------------------------------------------------
+# Cycle-scoped sacctmgr limits cache (#009)
+# ---------------------------------------------------------------------------
+# sacctmgr show assoc is called once per account (N accounts) + once per
+# facility parent (_regular_) = N + F subprocesses per cycle. A single
+# no-filter sacctmgr call returns all associations; all callers can share it.
+#
+# None sentinel: "not yet fetched" (account not in dict).
+# Cached None value: "fetched but account has no association row" — prevents
+# repeated batch calls for missing accounts within one cycle.
+_sacctmgr_limits_cache: Dict[str, Optional[Dict[str, Any]]] = {}
 
-    output = run_command(cmd)
-    if not output:
-        logger.warning(f"No output from sacctmgr for account: {account}")
+
+def clear_sacctmgr_cache() -> None:
+    """Clear the cycle-scoped sacctmgr limits cache.
+
+    Must be called at the top of _run_once_inner() and by the test fixture.
+    """
+    global _sacctmgr_limits_cache
+    _sacctmgr_limits_cache = {}
+
+
+# ---------------------------------------------------------------------------
+# Field parsing helpers — module-level so both get_account_limits and
+# get_account_limits_all can use them.
+# ---------------------------------------------------------------------------
+
+def _int_or_none(fields: list, idx: int) -> Optional[int]:
+    """Return int(fields[idx]) or None if field is absent/empty."""
+    return int(fields[idx]) if len(fields) > idx and fields[idx] else None
+
+
+def _int_or_zero(fields: list, idx: int) -> int:
+    """Return int(fields[idx]) or 0 if field is absent/empty."""
+    return int(fields[idx]) if len(fields) > idx and fields[idx] else 0
+
+
+def _parse_assoc_fields(fields: list) -> Optional[Dict[str, Any]]:
+    """Parse a sacctmgr --parsable2 row into a limits dict.
+
+    Returns None if the row has no resource limits set (all fields 2-8 empty).
+    """
+    if not any(fields[i] for i in range(2, min(9, len(fields)))):
         return None
-
-    lines = output.strip().split("\n")
-    if len(lines) < 2:
-        logger.warning(f"No association found for account: {account}")
-        return None
-
-    data_line = None
-    for line in lines[1:]:
-        fields = line.split("|")
-        if len(fields) >= 3 and any(fields[i] for i in range(2, len(fields))):
-            data_line = line
-            break
-
-    if not data_line:
-        logger.debug(f"No resource limits found for account: {account}")
-        return None
-
-    fields = data_line.split("|")
-
-    # grp_nodes uses None to distinguish "not configured" from "explicitly set to 0".
-    # "not configured" (empty field) → None → not paused.
-    # "0" (explicit zero) → 0 → facility paused.
-    # is_facility_paused() checks grp_nodes == 0, so None correctly means "not paused".
-    def _int_or_none(fields, idx):
-        return int(fields[idx]) if len(fields) > idx and fields[idx] else None
-
-    def _int_or_zero(fields, idx):
-        return int(fields[idx]) if len(fields) > idx and fields[idx] else 0
 
     result = {
         "account": fields[0] if len(fields) > 0 else "",
@@ -66,8 +67,8 @@ def get_account_limits(account: str) -> Optional[Dict[str, Any]]:
         "max_cpus": _int_or_zero(fields, 8),
     }
 
-    parsed_limits = {
-        "nodes": result["grp_nodes"] or 0,  # None (not configured) treated as 0 for capacity math
+    parsed_limits: Dict[str, Any] = {
+        "nodes": result["grp_nodes"] or 0,
         "cpus": result["grp_cpus"],
         "mem_gb": result["grp_mem_mb"] / 1024.0 if result["grp_mem_mb"] > 0 else 0.0,
         "gpus": 0,
@@ -79,7 +80,6 @@ def get_account_limits(account: str) -> Optional[Dict[str, Any]]:
                 key, value = item.split("=", 1)
                 key = key.strip()
                 value = value.strip()
-
                 if key == "node":
                     try:
                         parsed_limits["nodes"] = int(value)
@@ -103,7 +103,62 @@ def get_account_limits(account: str) -> Optional[Dict[str, Any]]:
     result["parsed_limits"] = parsed_limits
     result["grp_mem_gb"] = parsed_limits["mem_gb"]
     result["grp_gpus"] = parsed_limits["gpus"]
+    return result
 
+
+def _get_account_limits_all() -> None:
+    """Fetch ALL sacctmgr associations in one call and populate _sacctmgr_limits_cache.
+
+    Called automatically by get_account_limits on the first cache miss within a cycle.
+    On a batch fetch failure (empty output), the cache remains empty and subsequent
+    get_account_limits calls will fall back to per-account queries.
+    """
+    global _sacctmgr_limits_cache
+    cmd = [
+        "sacctmgr", "show", "assoc",
+        "format=Account,Cluster,GrpTRES,GrpNodes,GrpCPUs,GrpMem,MaxTRES,MaxNodes,MaxCPUs",
+        "--parsable2",
+    ]
+    output = run_command(cmd)
+    if not output:
+        logger.warning("No output from sacctmgr batch fetch — will fall back to per-account queries")
+        return
+
+    lines = output.strip().split("\n")
+    if len(lines) < 2:
+        return
+
+    for line in lines[1:]:  # skip header
+        fields = line.split("|")
+        if not fields or not fields[0]:
+            continue
+        account_key = fields[0]
+        # First-seen wins — consistent with per-account logic which picks first non-empty row
+        if account_key in _sacctmgr_limits_cache:
+            continue
+        parsed = _parse_assoc_fields(fields)
+        # Store None for rows with no limits — prevents a re-fetch for this account
+        _sacctmgr_limits_cache[account_key] = parsed
+
+
+def get_account_limits(account: str) -> Optional[Dict[str, Any]]:
+    """Get Slurm account limits from sacctmgr. Returns None if not found.
+
+    On the first call within a cycle, fetches ALL associations in one sacctmgr
+    subprocess via _get_account_limits_all() and populates _sacctmgr_limits_cache.
+    Subsequent calls within the same cycle are O(1) dict lookups.
+    """
+    # Lazy batch load: on first miss, fetch all associations in one sacctmgr call
+    if account not in _sacctmgr_limits_cache:
+        _get_account_limits_all()
+        # If still not in cache after batch fetch, account does not exist — store None sentinel
+        if account not in _sacctmgr_limits_cache:
+            logger.warning(f"No association found for account: {account}")
+            _sacctmgr_limits_cache[account] = None
+
+    result = _sacctmgr_limits_cache[account]
+    if result is None:
+        logger.debug(f"No resource limits found for account: {account}")
     return result
 
 

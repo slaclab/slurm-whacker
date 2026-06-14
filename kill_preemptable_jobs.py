@@ -41,6 +41,7 @@ from slurm.nodes import (  # noqa: F401
 from slurm.accounts import (  # noqa: F401
     get_account_limits, get_account_usage,
     get_facility_from_account, is_facility_paused, check_account_capacity,
+    clear_sacctmgr_cache,
 )
 from slurm.jobs import (  # noqa: F401
     get_jobs_reqtres, get_alloc_tres_batch, get_alloc_tres_from_scontrol,
@@ -795,6 +796,7 @@ def _run_once_inner(
     start_time: float,
 ):
     clear_scontrol_cache()
+    clear_sacctmgr_cache()
 
     from slurm.nodes import HAS_HOSTLIST
     if not HAS_HOSTLIST:
