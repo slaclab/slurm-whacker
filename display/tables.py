@@ -256,9 +256,13 @@ def display_resource_analysis(analysis: Dict, partition: str = "unknown", accoun
     mem_ok = not analysis["insufficient_mem"]
     gpu_ok = not analysis["insufficient_gpus"]
 
+    # Gap 1.2 — identify the binding constraint (resource that drove the kill count)
+    binding_jobs = {"cpu": analysis["jobs_for_cpu"], "mem": analysis["jobs_for_mem"], "gpu": analysis["jobs_for_gpu"]}
+    binding = max(binding_jobs, key=binding_jobs.get) if any(binding_jobs.values()) else "none"
+
     logger.info(
         f"resource_analysis facility={facility} partition={partition} "
-        f"min_jobs_to_kill={analysis['min_jobs_needed']} "
+        f"min_jobs_to_kill={analysis['min_jobs_needed']} binding_constraint={binding} "
         f"cpus_freed={analysis['cumulative_cpus_at_min']:.0f}/{analysis['total_cpus_needed']:.0f} "
         f"mem_freed_gb={total_mem_freed:.1f}/{analysis['total_mem_needed']:.1f} "
         f"gpus_freed={analysis['cumulative_gpus_at_min']}/{analysis['total_gpus_needed']} "

@@ -204,8 +204,9 @@ class TestGetNodesWithOnlyPreemptableJobs:
 
 class TestProcessExclusivePendingJobs:
     def test_returns_empty_for_empty_input(self):
-        result = kjp.process_exclusive_pending_jobs({}, {})
-        assert result == {}
+        jobs, intent = kjp.process_exclusive_pending_jobs({}, {})
+        assert jobs == {}
+        assert intent == {}
 
     def test_selects_node_and_returns_jobs_to_terminate(self, mocker):
         preemptable = [make_preemptable_job("200", nodes=["node1"]),
@@ -215,9 +216,11 @@ class TestProcessExclusivePendingJobs:
             return_value={"node1": preemptable},
         )
         pending = {"fpd:g4sim@milano": [{"job_id": "999", "partition": "milano"}]}
-        result = kjp.process_exclusive_pending_jobs(pending, {})
-        assert "fpd:g4sim@milano" in result
-        assert len(result["fpd:g4sim@milano"]) == 2
+        jobs, intent = kjp.process_exclusive_pending_jobs(pending, {})
+        assert "fpd:g4sim@milano" in jobs
+        assert len(jobs["fpd:g4sim@milano"]) == 2
+        # intent should map each killed job back to the pending job
+        assert "200" in intent and intent["200"][0]["job_id"] == "999"
 
     def test_no_terminations_when_no_preemptable_nodes(self, mocker):
         mocker.patch(
@@ -225,8 +228,8 @@ class TestProcessExclusivePendingJobs:
             return_value={},
         )
         pending = {"fpd:g4sim@milano": [{"job_id": "999", "partition": "milano"}]}
-        result = kjp.process_exclusive_pending_jobs(pending, {})
-        assert result == {} or all(len(v) == 0 for v in result.values())
+        jobs, intent = kjp.process_exclusive_pending_jobs(pending, {})
+        assert jobs == {} or all(len(v) == 0 for v in jobs.values())
 
     def test_prefers_node_with_fewer_jobs(self, mocker):
         # node1 has 1 job, node2 has 2 — should pick node1
@@ -238,8 +241,8 @@ class TestProcessExclusivePendingJobs:
             return_value={"node1": node1_jobs, "node2": node2_jobs},
         )
         pending = {"fpd:g4sim@milano": [{"job_id": "999", "partition": "milano"}]}
-        result = kjp.process_exclusive_pending_jobs(pending, {})
-        terminated_ids = {j["job_id"] for j in result.get("fpd:g4sim@milano", [])}
+        jobs, _ = kjp.process_exclusive_pending_jobs(pending, {})
+        terminated_ids = {j["job_id"] for j in jobs.get("fpd:g4sim@milano", [])}
         assert "200" in terminated_ids
         assert "201" not in terminated_ids
         assert "202" not in terminated_ids
@@ -255,9 +258,9 @@ class TestProcessExclusivePendingJobs:
             {"job_id": "999", "partition": "milano"},
             {"job_id": "998", "partition": "milano"},
         ]}
-        result = kjp.process_exclusive_pending_jobs(pending, {})
+        jobs, _ = kjp.process_exclusive_pending_jobs(pending, {})
         # job 200 should appear only once
-        job_ids = [j["job_id"] for j in result.get("fpd:g4sim@milano", [])]
+        job_ids = [j["job_id"] for j in jobs.get("fpd:g4sim@milano", [])]
         assert job_ids.count("200") == 1
 
 

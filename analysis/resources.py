@@ -3,6 +3,7 @@ parse_tres_value, sort_jobs_by_priority, group_jobs_by_partition."""
 from collections import defaultdict
 from typing import Any, Dict, List, Optional
 
+from loguru import logger
 from helpers import parse_account, parse_job_array_count
 from logging_utils import debug_log
 
@@ -112,6 +113,15 @@ def calculate_minimum_jobs_needed(
         f"All jobs: {target_cpus_needed:.0f} CPUs, {target_mem_needed:.1f}GB mem, {target_gpus_needed} GPUs "
         f"(CPUs/GPUs summed, Memory: largest must fit single node)"
     )
+    # Gap 1.1 — identify which pending job set each ceiling
+    if sorted_pending:
+        mem_driver = sorted_pending[0]
+        debug_log(
+            f"  pending_ceilings mem_driver=job_id={mem_driver.get('job_id','?')} "
+            f"mem={parse_tres_value(mem_driver.get('mem','0'), is_memory=True):.1f}GB "
+            f"cpus={parse_tres_value(mem_driver.get('cpus','0')):.0f} "
+            f"gpus={int(parse_tres_value(mem_driver.get('gpus','0')))}"
+        )
 
     jobs_by_node = defaultdict(list)
     for job in terminatable_jobs:
@@ -338,14 +348,28 @@ def select_jobs_to_terminate(
         f"mem_job_ids={analysis.get('mem_job_ids')}"
     )
 
+    # Gap 1.3 — promote insufficient-resource skips to INFO (visible without -vv)
     if analysis.get("insufficient_mem"):
-        debug_log("insufficient_mem reason=no_single_node_can_satisfy action=skip_termination")
+        logger.info(
+            f"skip_termination reason=insufficient_mem "
+            f"target_mem_gb={analysis.get('total_mem_needed', 0):.1f} "
+            f"best_node_can_free_gb={analysis.get('cumulative_mem_at_min', 0):.1f} "
+            f"max_free_mem_gb={analysis.get('free_mem_available', 0):.1f}"
+        )
         return []
     if analysis.get("insufficient_cpus"):
-        debug_log("insufficient_cpus reason=cannot_satisfy_after_killing_all action=skip_termination")
+        logger.info(
+            f"skip_termination reason=insufficient_cpus "
+            f"target_cpus={analysis.get('total_cpus_needed', 0):.0f} "
+            f"all_preemptable_cpus={analysis.get('cumulative_cpus_at_min', 0):.0f}"
+        )
         return []
     if analysis.get("insufficient_gpus"):
-        debug_log("insufficient_gpus reason=cannot_satisfy_after_killing_all action=skip_termination")
+        logger.info(
+            f"skip_termination reason=insufficient_gpus "
+            f"target_gpus={analysis.get('total_gpus_needed', 0)} "
+            f"all_preemptable_gpus={analysis.get('cumulative_gpus_at_min', 0)}"
+        )
         return []
 
     jobs_to_terminate = []
@@ -373,6 +397,13 @@ def select_jobs_to_terminate(
         if job["job_id"] in mem_job_ids:
             mem_jobs.append(job)
             jobs_to_terminate.append(job)
+            # Gap 1.4 — log why this specific job was selected
+            debug_log(
+                f"  select_job job_id={job['job_id']} reason=memory_node "
+                f"node={best_node_for_mem} "
+                f"mem_contribution_gb={parse_tres_value(job.get('mem', '0'), is_memory=True):.1f} "
+                f"priority={job.get('priority', '?')}"
+            )
 
     if mem_jobs:
         mem_jobs_cpus = sum(parse_tres_value(j.get("cpus", "0")) for j in mem_jobs)
@@ -390,6 +421,12 @@ def select_jobs_to_terminate(
                     and best_node in job.get("nodes", [])
                 ):
                     jobs_to_terminate.append(job)
+                    debug_log(
+                        f"  select_job job_id={job['job_id']} reason=cpu_gpu_fill_same_node "
+                        f"node={best_node} cpus={parse_tres_value(job.get('cpus', '0')):.0f} "
+                        f"gpus={int(parse_tres_value(job.get('gpus', '0')))} "
+                        f"priority={job.get('priority', '?')}"
+                    )
 
             for job in sorted_jobs:
                 if (
@@ -400,6 +437,13 @@ def select_jobs_to_terminate(
                     job_nodes = set(job.get("nodes", []))
                     if job_nodes & viable_nodes:
                         jobs_to_terminate.append(job)
+                        debug_log(
+                            f"  select_job job_id={job['job_id']} reason=cpu_gpu_fill_viable_node "
+                            f"node={next(iter(job_nodes & viable_nodes), '?')} "
+                            f"cpus={parse_tres_value(job.get('cpus', '0')):.0f} "
+                            f"gpus={int(parse_tres_value(job.get('gpus', '0')))} "
+                            f"priority={job.get('priority', '?')}"
+                        )
     else:
         cpus_needed = analysis["total_cpus_needed"]
         gpus_needed = analysis["total_gpus_needed"]
@@ -449,17 +493,37 @@ def select_jobs_to_terminate(
         if best_single_node:
             jobs_to_terminate.extend(best_single_node_jobs)
             debug_log(f"Optimized: All requirements satisfied by killing {len(best_single_node_jobs)} job(s) on single node {best_single_node}")
+            for j in best_single_node_jobs:
+                debug_log(
+                    f"  select_job job_id={j['job_id']} reason=single_node_optimal "
+                    f"node={best_single_node} cpus={parse_tres_value(j.get('cpus', '0')):.0f} "
+                    f"gpus={int(parse_tres_value(j.get('gpus', '0')))} "
+                    f"priority={j.get('priority', '?')}"
+                )
         else:
             best_node = analysis.get("best_node_for_mem")
             if best_node:
                 for job in sorted_jobs:
                     if len(jobs_to_terminate) < analysis["min_jobs_needed"] and best_node in job.get("nodes", []):
                         jobs_to_terminate.append(job)
+                        debug_log(
+                            f"  select_job job_id={job['job_id']} reason=multi_node_best_mem_node "
+                            f"node={best_node} cpus={parse_tres_value(job.get('cpus', '0')):.0f} "
+                            f"gpus={int(parse_tres_value(job.get('gpus', '0')))} "
+                            f"priority={job.get('priority', '?')}"
+                        )
 
             for job in sorted_jobs:
                 if job not in jobs_to_terminate and len(jobs_to_terminate) < analysis["min_jobs_needed"]:
                     job_nodes = set(job.get("nodes", []))
                     if job_nodes & viable_nodes:
                         jobs_to_terminate.append(job)
+                        debug_log(
+                            f"  select_job job_id={job['job_id']} reason=multi_node_viable "
+                            f"node={next(iter(job_nodes & viable_nodes), '?')} "
+                            f"cpus={parse_tres_value(job.get('cpus', '0')):.0f} "
+                            f"gpus={int(parse_tres_value(job.get('gpus', '0')))} "
+                            f"priority={job.get('priority', '?')}"
+                        )
 
     return jobs_to_terminate

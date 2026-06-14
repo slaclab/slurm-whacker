@@ -84,7 +84,11 @@ def filter_pending_jobs_by_account_capacity(
         is_paused, pause_reason = paused_facilities[facility]
 
         if is_paused:
-            logger.info(f"Skipping account {account}: {pause_reason}")
+            # Gap 3.3 — structured log with job count
+            logger.info(
+                f"account_paused account={account} jobs={len(jobs)} "
+                f"facility={facility} reason=facility_paused"
+            )
             for job in jobs:
                 jobs_in_paused_facilities.append(job)
                 job_capacity_checks[job["job_id"]] = {
@@ -105,6 +109,12 @@ def filter_pending_jobs_by_account_capacity(
                 for job in jobs:
                     job_capacity_checks[job["job_id"]] = capacity_check
             else:
+                # Gap 3.1 — per-account at-limit INFO (not just the aggregate at end)
+                logger.info(
+                    f"account_at_limit account={account} "
+                    f"blocking={','.join(capacity_check['blocking_resources'])} "
+                    f"jobs_skipped={len(jobs)}"
+                )
                 for job in jobs:
                     jobs_at_limit.append(job)
                     job_capacity_checks[job["job_id"]] = capacity_check
@@ -239,6 +249,11 @@ def filter_pending_jobs_by_account_capacity(
     if jobs_at_limit:
         num_at_limit = len(set(job["account"] for job in jobs_at_limit))
         verbose_log(f"at_limit jobs={total_jobs_at_limit} accounts={num_at_limit} reason=account_limits_exceeded")
+        # Gap 3.2 — at-limit job IDs searchable at -v
+        at_limit_ids = ",".join(j["job_id"] for j in jobs_at_limit[:10])
+        if len(jobs_at_limit) > 10:
+            at_limit_ids += f",...(+{len(jobs_at_limit) - 10})"
+        verbose_log(f"at_limit_job_ids ids={at_limit_ids}")
 
     if not jobs_with_capacity_by_account:
         logger.info("no_actionable_jobs reason=all_pending_jobs_at_account_limits")
@@ -408,8 +423,33 @@ def process_account(
         partition_jobs_to_terminate = select_jobs_to_terminate(partition_preemptable, analysis, node_mem_info)
         all_jobs_to_terminate.extend(partition_jobs_to_terminate)
 
+        # Gap 1.6 — per-partition decision visible at INFO
+        if partition_jobs_to_terminate:
+            binding = max(
+                {"cpu": analysis["jobs_for_cpu"], "mem": analysis["jobs_for_mem"], "gpu": analysis["jobs_for_gpu"]},
+                key=lambda k: {"cpu": analysis["jobs_for_cpu"], "mem": analysis["jobs_for_mem"], "gpu": analysis["jobs_for_gpu"]}[k],
+            )
+            pending_ids = ",".join(p.get("job_id", "?") for p in partition_pending[:5])
+            if len(partition_pending) > 5:
+                pending_ids += f",...(+{len(partition_pending) - 5})"
+            logger.info(
+                f"partition_decision account={facility}:{repo} partition={partition} "
+                f"pending={len(partition_pending)} pending_ids={pending_ids} "
+                f"to_kill={len(partition_jobs_to_terminate)} binding_constraint={binding}"
+            )
+
         for j in partition_jobs_to_terminate:
             jobs_to_terminate_intent[j.get("job_id")].extend(partition_pending)
+            # Gap 1.5 — log the causal intent at decision time (not just at execution time)
+            pending_ids = ",".join(p.get("job_id", "?") for p in partition_pending[:5])
+            if len(partition_pending) > 5:
+                pending_ids += f",...(+{len(partition_pending) - 5})"
+            verbose_log(
+                f"intent job_id={j.get('job_id')} partition={partition} "
+                f"serves_pending={len(partition_pending)} pending_ids={pending_ids} "
+                f"priority={j.get('priority', '?')} cpus={j.get('cpus', '?')} "
+                f"mem={j.get('mem', '?')} gpus={j.get('gpus', '?')}"
+            )
 
     deduped_intent = {}
     for job_id, pjs in jobs_to_terminate_intent.items():
@@ -514,19 +554,7 @@ def execute_account_terminations(
         logger.info("termination_result action=none reason=no_jobs_selected")
         return
 
-    for job in all_jobs_to_terminate:
-        nodelist = job.get('nodelist', ','.join(job.get('nodes', [])))
-        scope = format_job_scope(
-            account=job.get("account"), user=job.get("user"),
-            partition=job.get("partition"), qos=job.get("qos"),
-        )
-        scope_kv = f" scope={scope}" if scope else ""
-        logger.info(
-            f"job_to_kill{scope_kv} job_id={job['job_id']} priority={job['priority']} "
-            f"cpus={job.get('cpus', 0)} mem={job.get('mem', 'N/A')} gpus={job.get('gpus', 0)} "
-            f"node_count={len(job['nodes'])} nodelist={nodelist} dry_run={dry_run}"
-        )
-
+    # Build intent map first so job_to_kill logs can include pending job IDs (Gap 4.1)
     intent_by_job_id: Dict[str, List] = defaultdict(list)
     for result in account_results:
         for job_id, pjs in (result.get("jobs_to_terminate_intent") or {}).items():
@@ -540,6 +568,25 @@ def execute_account_terminations(
             if pj_id and pj_id not in uniq:
                 uniq[pj_id] = pj
         dedup_intent[job_id] = list(uniq.values())
+
+    for job in all_jobs_to_terminate:
+        nodelist = job.get('nodelist', ','.join(job.get('nodes', [])))
+        scope = format_job_scope(
+            account=job.get("account"), user=job.get("user"),
+            partition=job.get("partition"), qos=job.get("qos"),
+        )
+        scope_kv = f" scope={scope}" if scope else ""
+        # Gap 4.1 — include which pending jobs this kill serves
+        for_pending = dedup_intent.get(job["job_id"], [])
+        pending_ids = ",".join(pj.get("job_id", "?") for pj in for_pending[:5])
+        if len(for_pending) > 5:
+            pending_ids += f",...(+{len(for_pending) - 5})"
+        for_pending_kv = f" for_pending={pending_ids}" if pending_ids else ""
+        logger.info(
+            f"job_to_kill{scope_kv} job_id={job['job_id']} priority={job['priority']} "
+            f"cpus={job.get('cpus', 0)} mem={job.get('mem', 'N/A')} gpus={job.get('gpus', 0)} "
+            f"node_count={len(job['nodes'])} nodelist={nodelist}{for_pending_kv} dry_run={dry_run}"
+        )
 
     if dry_run:
         logger.info(f"termination_result dry_run=true would_cancel={len(all_jobs_to_terminate)}")
@@ -579,6 +626,9 @@ def execute_account_terminations(
                     pj_scope_kv = f" scope={pj_scope}" if pj_scope else ""
                     logger.debug(
                         f"job_canceled_intent{pj_scope_kv} canceled_job_id={job['job_id']} "
+                        f"canceled_priority={job.get('priority', '?')} "
+                        f"canceled_cpus={job.get('cpus', '0')} canceled_mem={job.get('mem', 'N/A')} "
+                        f"canceled_gpus={job.get('gpus', '0')} "
                         f"pending_job_id={pj.get('job_id','unknown')} "
                         f"pending_reason={pj.get('reason','unknown')} "
                         f"pending_cpus={pj.get('cpus','0')} pending_mem={pj.get('mem','0GB')} "
@@ -597,12 +647,18 @@ def execute_account_terminations(
 def process_exclusive_pending_jobs(
     exclusive_jobs_by_account: Dict[str, List[Dict[str, Any]]],
     node_mem_info: Dict[str, Dict[str, float]],
-) -> Dict[str, List[Dict[str, Any]]]:
-    """Find nodes with only preemptable jobs and select them for exclusive job clearance."""
+) -> tuple:
+    """Find nodes with only preemptable jobs and select them for exclusive job clearance.
+
+    Returns (jobs_by_account, intent_by_job_id) so the execution path can log
+    which exclusive pending job caused each preemptable kill.
+    """
     if not exclusive_jobs_by_account:
-        return {}
+        return {}, {}
 
     jobs_to_terminate_by_account: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+    # Gap 2.1 (structural fix) — track intent for exclusive kills
+    intent_by_job_id: Dict[str, List] = defaultdict(list)
     nodes_being_cleared: Set[str] = set()
     partition_nodes_cache: Dict[str, Dict[str, List[Dict[str, Any]]]] = {}
 
@@ -644,8 +700,22 @@ def process_exclusive_pending_jobs(
                     best_job_count = job_count
                     best_total_priority = total_priority
 
+            # Gap 2.2 — node selection reasoning
+            debug_log(
+                f"  exclusive_node_selection pending_job_id={pending_job['job_id']} "
+                f"partition={partition} candidates={len(nodes_only_preemptable)} "
+                f"already_clearing={len(nodes_being_cleared)} "
+                f"selected={selected_node or 'none'} "
+                f"jobs_on_node={best_job_count if selected_node else 0} "
+                f"total_priority={best_total_priority if selected_node else 0}"
+            )
+
             if selected_node and selected_jobs:
-                verbose_log(f"Selected node {selected_node} for exclusive job {pending_job['job_id']} - will terminate {len(selected_jobs)} preemptable job(s) (total_priority={best_total_priority})")
+                verbose_log(
+                    f"exclusive_node_selected pending_job_id={pending_job['job_id']} "
+                    f"node={selected_node} partition={partition} "
+                    f"to_kill={len(selected_jobs)} total_priority={best_total_priority}"
+                )
                 nodes_being_cleared.add(selected_node)
 
                 existing_job_ids = {j["job_id"] for j in jobs_to_terminate_by_account[account]}
@@ -653,12 +723,28 @@ def process_exclusive_pending_jobs(
                     if job["job_id"] not in existing_job_ids:
                         jobs_to_terminate_by_account[account].append(job)
                         existing_job_ids.add(job["job_id"])
+                        # Gap 2.1 — record causal intent for each kill
+                        intent_by_job_id[job["job_id"]].append(pending_job)
+                        logger.info(
+                            f"exclusive_kill_decision "
+                            f"preemptable_job_id={job['job_id']} "
+                            f"pending_job_id={pending_job['job_id']} "
+                            f"node={selected_node} partition={partition} "
+                            f"preemptable_priority={job.get('priority', '?')}"
+                        )
+            elif nodes_only_preemptable and not selected_node:
+                # Gap 2.3 — all candidate nodes already being cleared
+                verbose_log(
+                    f"exclusive_cannot_serve pending_job_id={pending_job['job_id']} "
+                    f"partition={partition} reason=all_candidate_nodes_already_clearing "
+                    f"candidates={len(nodes_only_preemptable)} clearing={len(nodes_being_cleared)}"
+                )
 
     total_jobs = sum(len(jobs) for jobs in jobs_to_terminate_by_account.values())
     if total_jobs > 0:
         logger.info(f"exclusive_job_processing nodes_to_clear={len(nodes_being_cleared)} preemptable_jobs_to_terminate={total_jobs}")
 
-    return dict(jobs_to_terminate_by_account)
+    return dict(jobs_to_terminate_by_account), dict(intent_by_job_id)
 
 
 # ---------------------------------------------------------------------------
@@ -727,8 +813,9 @@ def _run_once_inner(
     display_pending_jobs_summary(all_pending_jobs)
 
     exclusive_jobs_to_terminate: Dict[str, List[Dict[str, Any]]] = {}
+    exclusive_intent: Dict[str, List] = {}
     if exclusive_jobs_by_account and not disable_exclusive_processing:
-        exclusive_jobs_to_terminate = process_exclusive_pending_jobs(
+        exclusive_jobs_to_terminate, exclusive_intent = process_exclusive_pending_jobs(
             dict(exclusive_jobs_by_account), {},
         )
 
@@ -758,12 +845,20 @@ def _run_once_inner(
             for job in jobs_to_terminate:
                 if job["job_id"] not in existing_job_ids:
                     existing_result["jobs_to_terminate"].append(job)
+            # Gap 2.1 — merge exclusive intent into existing result's intent map
+            existing_intent = existing_result.setdefault("jobs_to_terminate_intent", {})
+            for job_id, pjs in exclusive_intent.items():
+                if job_id not in existing_intent:
+                    existing_intent[job_id] = pjs
+                else:
+                    existing_intent[job_id].extend(pjs)
         else:
             account_results.append({
                 "account": account,
                 "pending_count": len(exclusive_jobs_by_account.get(account, [])),
                 "preemptable_count": len(jobs_to_terminate),
                 "jobs_to_terminate": jobs_to_terminate,
+                "jobs_to_terminate_intent": exclusive_intent,
                 "analysis": None, "limits": None, "usage": None,
                 "at_limit": False, "limit_type": None,
             })
