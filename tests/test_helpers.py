@@ -80,6 +80,7 @@ def test_parse_tres_value(tres_str, is_memory, expected):
     ("N/A",    1,  "N/A"),
     ("",       1,  "N/A"),
     ("1048576K", 1, "1.0GB"),     # KB input: 1048576 / 1024 / 1024 = 1.0GB
+    ("garbage",  1, "0.0GB"),     # unparseable → 0.0GB (not original string)
 ])
 def test_convert_memory_to_gb(mem_str, num_cores, expected):
     result = kjp.convert_memory_to_gb(mem_str, num_cores)
