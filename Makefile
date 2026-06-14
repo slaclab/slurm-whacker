@@ -2,12 +2,12 @@
 # Creates and manages a Python virtual environment for the project
 
 VENV_DIR = venv
-PYTHON = python3.9
+PYTHON = python3
 VENV_PYTHON = $(VENV_DIR)/bin/python
 VENV_PIP = $(VENV_DIR)/bin/pip
 SCRIPT = kill_preemptable_jobs.py
 
-.PHONY: all venv install clean run dry-run help dry-run-full-account run-full-account
+.PHONY: all venv install clean run dry-run help dry-run-full-account run-full-account test
 
 # Default target
 all: dev
@@ -35,6 +35,11 @@ install: $(VENV_DIR)/bin/activate
 	$(VENV_PIP) install -r requirements.txt
 
 dev: install
+
+# Run automated test suite
+test:
+	@echo "Running automated test suite..."
+	$(PYTHON) -m pytest tests/ -v
 
 # Run the script in dry-run mode (default: facility matching)
 dry-run: install
@@ -92,6 +97,9 @@ help:
 	@echo "  make run                          - Run script and kill jobs (facility matching - default, summaries only)"
 	@echo "  make run-v                        - Run with tables (facility matching)"
 	@echo "  make run-vv                       - Run with full debug (facility matching)"
+	@echo ""
+	@echo "Testing:"
+	@echo "  make test                    - Run automated test suite (no Slurm required)"
 	@echo ""
 	@echo "Maintenance:"
 	@echo "  make clean                   - Remove virtual environment and cache files"

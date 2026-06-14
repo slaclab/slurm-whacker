@@ -13,7 +13,6 @@ Usage:
 import sys
 from kill_preemptable_jobs import (
     get_pending_jobs_with_assocgrpnodelimit,
-    display_pending_jobs_table,
     display_pending_jobs_summary,
     setup_logger,
 )
@@ -21,7 +20,7 @@ from kill_preemptable_jobs import (
 
 def main():
     # Setup logging
-    setup_logger(verbose=True)
+    setup_logger(verbosity=1)
     
     print("Fetching pending jobs with AssocGrpNodeLimit...")
     
@@ -36,10 +35,6 @@ def main():
     
     # Display the detailed table
     print("=" * 80)
-    print("DETAILED PENDING JOBS TABLE")
-    print("=" * 80)
-    display_pending_jobs_table(pending_jobs)
-    
     # Display the summary
     display_pending_jobs_summary(pending_jobs)
     

@@ -55,7 +55,7 @@ def test_account_limits(account: str):
 
 def main():
     """Main function to test account limits."""
-    setup_logger(verbose=True)
+    setup_logger(verbosity=1)
     
     # Test accounts - use command line argument or defaults
     test_accounts = []

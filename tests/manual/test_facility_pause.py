@@ -129,7 +129,7 @@ def test_child_account(account: str):
 
 def main():
     """Main function to test facility pause detection."""
-    setup_logger(verbose=False)
+    setup_logger(verbosity=0)
     
     # Test accounts - use command line argument or defaults
     test_accounts = []

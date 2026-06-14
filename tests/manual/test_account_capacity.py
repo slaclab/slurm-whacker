@@ -175,7 +175,7 @@ def test_account_capacity(account: str):
 
 def main():
     """Main function to test account capacity."""
-    setup_logger(verbose=False)
+    setup_logger(verbosity=0)
     
     # Test accounts - use command line argument or defaults
     test_accounts = []

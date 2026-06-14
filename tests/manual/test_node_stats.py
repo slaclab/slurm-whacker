@@ -38,7 +38,7 @@ def get_all_nodes():
 
 def main():
     # Setup logging
-    setup_logger(verbose=True)
+    setup_logger(verbosity=1)
     
     # Get nodes to analyze
     if len(sys.argv) > 1:
