@@ -30,8 +30,45 @@ try:
 except ImportError:
     HAS_HOSTLIST = False
 
-# Global verbosity level
-VERBOSITY = 0
+# ---------------------------------------------------------------------------
+# Re-export from new modules — allows gradual migration while keeping tests
+# green (tests import kill_preemptable_jobs directly).
+# ---------------------------------------------------------------------------
+from logging_utils import VERBOSITY, verbose_log, debug_log, trace_log, setup_logger  # noqa: F401, F811
+from helpers import (  # noqa: F401, F811
+    parse_memory_to_gb, parse_gpu_count_from_tres,
+    parse_account, parse_job_array_count, account_matches_filter,
+)
+from display.formatting import (  # noqa: F401, F811
+    convert_memory_to_gb, format_job_scope, format_account_user, format_partition_qos,
+)
+from display.tables import (  # noqa: F401, F811
+    TableColumn, display_table,
+    display_node_job_statistics, display_pending_jobs_summary, display_resource_analysis,
+    display_all_jobs_with_status, display_facility_node_analysis,
+    display_summary, display_consolidated_preemptable_jobs,
+)
+from slurm.commands import SlurmCommandError, run_command, kill_job  # noqa: F401, F811
+from slurm.nodes import (  # noqa: F401, F811
+    _nodelist_cache, expand_nodelist, get_node_memory_info, get_node_job_statistics,
+)
+from slurm.accounts import (  # noqa: F401, F811
+    get_account_limits, get_account_usage,
+    get_facility_from_account, is_facility_paused, check_account_capacity,
+)
+from slurm.jobs import (  # noqa: F401, F811
+    get_jobs_reqtres, get_alloc_tres_batch, get_alloc_tres_from_scontrol,
+    get_pending_jobs_with_assocgrpnodelimit, get_nodes_by_account,
+    get_preemptable_jobs_on_nodes, get_nodes_with_only_preemptable_jobs,
+    get_partition_counts,
+)
+from analysis.resources import (  # noqa: F401, F811
+    parse_tres_value, sort_jobs_by_priority, group_jobs_by_partition,
+    calculate_minimum_jobs_needed, select_jobs_to_terminate,
+)
+from analysis.facilities import (  # noqa: F401, F811
+    analyze_facility_node_distribution, process_facility, process_facility_consolidation,
+)
 
 
 class SlurmCommandError(Exception):

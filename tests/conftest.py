@@ -5,17 +5,23 @@ sys.path.insert(0, str(Path(__file__).parent.parent))
 
 import pytest
 import kill_preemptable_jobs as kjp
+import logging_utils
+import slurm.nodes as slurm_nodes
 from loguru import logger
 
 
 @pytest.fixture(autouse=True)
 def reset_global_state():
     """Reset module-level mutable state before and after each test."""
-    kjp.VERBOSITY = 0
-    kjp._nodelist_cache.clear()
+    logging_utils.VERBOSITY = 0
+    kjp.VERBOSITY = 0  # kept for backwards compat with tests that import kjp.VERBOSITY
+    slurm_nodes._nodelist_cache.clear()
+    kjp._nodelist_cache.clear()  # same object, but clear both refs to be explicit
     logger.disable("kill_preemptable_jobs")
     yield
+    logging_utils.VERBOSITY = 0
     kjp.VERBOSITY = 0
+    slurm_nodes._nodelist_cache.clear()
     kjp._nodelist_cache.clear()
     logger.enable("kill_preemptable_jobs")
 
