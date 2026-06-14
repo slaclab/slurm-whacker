@@ -212,3 +212,49 @@ def test_empty_node_mem_info_zero_mem_target():
     assert result["insufficient_mem"] is False
     assert result["jobs_for_mem"] == 0
     assert result["min_jobs_needed"] == 1    # CPU drives it
+
+
+# ---------------------------------------------------------------------------
+# jobs_by_node passthrough (#011)
+# ---------------------------------------------------------------------------
+
+def test_calculate_minimum_returns_jobs_by_node():
+    """Return dict must contain jobs_by_node — a plain dict keyed by node name."""
+    terminatable = [
+        running_job("200", cpus="48", mem="30GB", nodes=["node1"]),
+        running_job("201", cpus="48", mem="30GB", nodes=["node2"]),
+    ]
+    pending = [pending_job("100", cpus="48", mem="30GB")]
+    node_mem = {"node1": node(), "node2": node()}
+
+    result = kjp.calculate_minimum_jobs_needed(pending, terminatable, node_mem)
+
+    assert "jobs_by_node" in result
+    jbn = result["jobs_by_node"]
+    assert type(jbn) is dict           # plain dict, not defaultdict
+    assert "node1" in jbn
+    assert "node2" in jbn
+    assert jbn["node1"][0]["job_id"] == "200"
+    assert jbn["node2"][0]["job_id"] == "201"
+
+
+def test_calculate_minimum_jobs_by_node_multi_node_job():
+    """A job spanning multiple nodes appears under both node keys."""
+    terminatable = [running_job("200", cpus="48", mem="30GB", nodes=["node1", "node2"])]
+    pending = [pending_job("100", cpus="48", mem="30GB")]
+    node_mem = {"node1": node(), "node2": node()}
+
+    result = kjp.calculate_minimum_jobs_needed(pending, terminatable, node_mem)
+
+    jbn = result["jobs_by_node"]
+    assert "200" in {j["job_id"] for j in jbn.get("node1", [])}
+    assert "200" in {j["job_id"] for j in jbn.get("node2", [])}
+
+
+def test_calculate_minimum_jobs_by_node_empty_terminatable():
+    """Empty terminatable_jobs → jobs_by_node is {} (present, not absent)."""
+    pending = [pending_job("100", cpus="48", mem="30GB")]
+    result = kjp.calculate_minimum_jobs_needed(pending, [], {})
+
+    assert "jobs_by_node" in result
+    assert result["jobs_by_node"] == {}

@@ -345,6 +345,9 @@ def calculate_minimum_jobs_needed(
         "mem_needed_from_jobs": max(0, max_mem_needed - max_free_mem),
         "mem_job_ids": mem_job_ids,
         "best_node_for_mem": best_node_for_mem,
+        # jobs_by_node passed through so select_jobs_to_terminate can reuse it
+        # rather than rebuilding from terminatable_jobs. Plain dict (not defaultdict).
+        "jobs_by_node": dict(jobs_by_node),
     }
 
 
@@ -500,11 +503,18 @@ def select_jobs_to_terminate(
         cpus_needed = analysis["total_cpus_needed"]
         gpus_needed = analysis["total_gpus_needed"]
 
-        jobs_by_node = defaultdict(list)
-        for job in sorted_jobs:
-            for node in job.get("nodes", []):
-                if node in viable_nodes:
-                    jobs_by_node[node].append(job)
+        # Use the jobs_by_node dict already built by calculate_minimum_jobs_needed
+        # if available. The cached dict maps ALL nodes (no viable_nodes filter), so
+        # apply the filter here to preserve the same selection semantics.
+        _cached_jbn = analysis.get("jobs_by_node")
+        if _cached_jbn is not None:
+            jobs_by_node = {n: jobs for n, jobs in _cached_jbn.items() if n in viable_nodes}
+        else:
+            jobs_by_node = defaultdict(list)
+            for job in sorted_jobs:
+                for node in job.get("nodes", []):
+                    if node in viable_nodes:
+                        jobs_by_node[node].append(job)
 
         best_single_node = None
         best_single_node_jobs = []
