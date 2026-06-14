@@ -444,6 +444,41 @@ def select_jobs_to_terminate(
                             f"gpus={int(parse_tres_value(job.get('gpus', '0')))} "
                             f"priority={job.get('priority', '?')}"
                         )
+
+            # Post-selection verification: min_jobs_needed is computed from a sequential
+            # CPU/GPU scan that may not account for the specific jobs actually chosen for
+            # memory. Recompute the actual resources in jobs_to_terminate and extend if
+            # the selected set still doesn't satisfy CPU or GPU targets.
+            selected_ids = {j["job_id"] for j in jobs_to_terminate}
+            actual_cpus = sum(parse_tres_value(j.get("cpus", "0")) for j in jobs_to_terminate)
+            actual_gpus = sum(int(parse_tres_value(j.get("gpus", "0"))) for j in jobs_to_terminate)
+            cpu_target = analysis["total_cpus_needed"]
+            gpu_target = analysis["total_gpus_needed"]
+
+            if actual_cpus < cpu_target or actual_gpus < gpu_target:
+                debug_log(
+                    f"  post_selection_gap: actual_cpus={actual_cpus:.0f}/{cpu_target:.0f} "
+                    f"actual_gpus={actual_gpus}/{gpu_target} — extending selection"
+                )
+                # Memory is already handled by the memory-required jobs above.
+                # Additional jobs here are purely for CPU/GPU — any sorted job qualifies,
+                # not just those on viable-memory nodes.
+                for job in sorted_jobs:
+                    if actual_cpus >= cpu_target and actual_gpus >= gpu_target:
+                        break
+                    if job["job_id"] in selected_ids:
+                        continue
+                    jobs_to_terminate.append(job)
+                    selected_ids.add(job["job_id"])
+                    actual_cpus += parse_tres_value(job.get("cpus", "0"))
+                    actual_gpus += int(parse_tres_value(job.get("gpus", "0")))
+                    debug_log(
+                        f"  select_job job_id={job['job_id']} reason=post_selection_cpu_gpu_gap "
+                        f"node={job.get('nodes', ['?'])[0]} "
+                        f"cpus={parse_tres_value(job.get('cpus', '0')):.0f} "
+                        f"gpus={int(parse_tres_value(job.get('gpus', '0')))} "
+                        f"priority={job.get('priority', '?')}"
+                    )
     else:
         cpus_needed = analysis["total_cpus_needed"]
         gpus_needed = analysis["total_gpus_needed"]

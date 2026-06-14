@@ -487,6 +487,94 @@ def test_select_jobs_excludes_non_viable_nodes_multi_node():
     print("✓ Test passed: Excludes jobs from non-viable nodes in multi-node scenarios")
 
 
+def test_select_jobs_extends_when_memory_and_cpu_jobs_diverge():
+    """
+    Regression test for the min_jobs_needed mismatch bug:
+    calculate_minimum_jobs_needed computes jobs_for_cpu from a sequential positional
+    scan of sorted_jobs. When the memory-required job is on a different node than the
+    CPU-heavy jobs, min_jobs_needed can be set to 1 even though the one selected job
+    (the memory job) does not provide enough CPUs.
+
+    Fix: select_jobs_to_terminate now post-validates the selected set and extends it
+    from viable nodes if actual CPUs/GPUs fall short of the target.
+
+    Scenario:
+      sorted_jobs: [J1(50 CPU, node1), J2(5 CPU, node2-memory-node)]
+      Target: 50 CPUs + 200GB memory (must be on node2)
+      Phase 3 would see jobs_for_cpu=1 (J1 alone provides 50 CPUs)
+      Phase 2 would see jobs_for_mem=1 (J2 on node2 for memory)
+      min_jobs_needed = max(1,1) = 1
+      Without fix: select returns [J2] — only 5 CPUs freed, pending job stays blocked.
+      With fix: post-selection check detects 5 < 50 CPUs and extends to include J1.
+    """
+    sorted_jobs = [
+        {
+            "job_id": "J1",
+            "user": "u1",
+            "account": "fpd:g4sim@milano",
+            "priority": "1",
+            "cpus": "50",
+            "mem": "10GB",
+            "gpus": "0",
+            "nodes": ["node1"],
+            "partition": "milano",
+        },
+        {
+            "job_id": "J2",
+            "user": "u2",
+            "account": "fpd:g4sim@milano",
+            "priority": "2",
+            "cpus": "5",
+            "mem": "200GB",
+            "gpus": "0",
+            "nodes": ["node2"],
+            "partition": "milano",
+        },
+    ]
+
+    # Analysis where memory job (J2) and CPU job (J1) are on different nodes.
+    # min_jobs_needed=1 is set because positional scan says 1 job covers CPUs (J1),
+    # and 1 job covers memory (J2) — but they are different jobs.
+    analysis = {
+        "min_jobs_needed": 1,
+        "jobs_for_cpu": 1,
+        "jobs_for_mem": 1,
+        "jobs_for_gpu": 0,
+        "total_cpus_needed": 50.0,
+        "total_mem_needed": 200.0,
+        "total_gpus_needed": 0,
+        "cumulative_cpus_at_min": 50.0,
+        "cumulative_mem_at_min": 200.0,
+        "cumulative_gpus_at_min": 0,
+        "insufficient_cpus": False,
+        "insufficient_mem": False,
+        "insufficient_gpus": False,
+        "free_mem_available": 10.0,
+        "mem_needed_from_jobs": 190.0,
+        "mem_job_ids": {"J2"},           # J2 is the memory job (on node2)
+        "best_node_for_mem": "node2",
+    }
+
+    node_mem_info = {
+        "node1": {"total_mem_gb": 480.0, "allocated_mem_gb": 10.0, "free_mem_gb": 10.0, "partition": "milano"},
+        "node2": {"total_mem_gb": 480.0, "allocated_mem_gb": 270.0, "free_mem_gb": 10.0, "partition": "milano"},
+    }
+
+    result = select_jobs_to_terminate(sorted_jobs, analysis, node_mem_info)
+    result_ids = {job["job_id"] for job in result}
+
+    # Both J1 (for CPUs) and J2 (for memory) must be selected
+    assert "J2" in result_ids, f"Memory job J2 must be selected. Got: {result_ids}"
+    assert "J1" in result_ids, (
+        f"CPU job J1 must also be selected because J2 alone provides only 5 CPUs "
+        f"but 50 are needed. Got: {result_ids}"
+    )
+
+    # Verify the selected set actually satisfies both targets
+    total_cpus = sum(int(j["cpus"]) for j in result)
+    assert total_cpus >= 50, f"Selected jobs must provide >= 50 CPUs. Got {total_cpus}"
+
+
 if __name__ == "__main__":
     print("Testing select_jobs_to_terminate logic...\n")
 

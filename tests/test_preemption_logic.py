@@ -130,9 +130,9 @@ class TestCheckAccountCapacity:
 # ---------------------------------------------------------------------------
 
 class TestIsFacilityPaused:
-    def test_paused_when_grp_nodes_zero(self, mocker):
+    def test_paused_when_grp_nodes_explicitly_zero(self, mocker):
         limits = make_limits()
-        limits["grp_nodes"] = 0
+        limits["grp_nodes"] = 0  # explicit zero → facility paused
         mocker.patch("slurm.accounts.get_account_limits", return_value=limits)
         paused, reason = kjp.is_facility_paused("fpd:g4sim@milano")
         assert paused is True
@@ -142,6 +142,16 @@ class TestIsFacilityPaused:
     def test_not_paused_when_grp_nodes_nonzero(self, mocker):
         limits = make_limits()
         limits["grp_nodes"] = 100
+        mocker.patch("slurm.accounts.get_account_limits", return_value=limits)
+        paused, reason = kjp.is_facility_paused("fpd:g4sim@milano")
+        assert paused is False
+        assert reason is None
+
+    def test_not_paused_when_grp_nodes_not_configured(self, mocker):
+        # None means sacctmgr returned an empty field (not configured) — must NOT be
+        # treated as paused. Previously a bug: empty field → 0 → falsely paused.
+        limits = make_limits()
+        limits["grp_nodes"] = None
         mocker.patch("slurm.accounts.get_account_limits", return_value=limits)
         paused, reason = kjp.is_facility_paused("fpd:g4sim@milano")
         assert paused is False

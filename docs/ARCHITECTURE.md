@@ -235,6 +235,18 @@ Each account's analysis receives the full cross-account preemptable job list —
 
 `execute_account_terminations` records which pending jobs each cancellation is intended to serve (`jobs_to_terminate_intent`), logged as `for_pending=` in `job_to_kill` and as `job_canceled_intent` lines at `-v`. This preserves an audit trail linking every `scancel` to the blocked work it is clearing space for. The exclusive path also populates intent since `process_exclusive_pending_jobs` returns `(jobs, intent)` as a tuple.
 
+### Known limitations
+
+**`jobs[0]` as representative for account capacity check**
+
+`filter_pending_jobs_by_account_capacity` calls `check_account_capacity(account, jobs[0])` and applies the result to all jobs in the account. If `jobs[0]` is the largest job and the account is at its limit, smaller jobs that could benefit from preemption are also skipped. `jobs` is in squeue output order, which is not sorted by job size. Effect: under-action only — no pointless kills, but some opportunities missed.
+
+**Viable-node restriction in the no-memory-kills path**
+
+In `select_jobs_to_terminate`, when memory is already satisfied, `viable_nodes` is restricted to nodes with current free memory >= the pending job's memory requirement. Preemptable jobs on nodes where current free memory is tight are excluded from CPU/GPU kill consideration, even though killing them would free both CPUs and their memory. Effect: under-action only in heterogeneous-memory partitions.
+
+---
+
 ### Account format
 
 Accounts follow the pattern `<facility>:<repo>@<cluster>`. The facility is the primary grouping key for node scoping and fragmentation analysis. `<facility>:default@...` accounts are excluded from preemption triggers (those jobs don't count against `AssocGrpNodeLimit`).

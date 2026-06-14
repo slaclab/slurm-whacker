@@ -44,20 +44,30 @@ def get_account_limits(account: str) -> Optional[Dict[str, Any]]:
 
     fields = data_line.split("|")
 
+    # grp_nodes uses None to distinguish "not configured" from "explicitly set to 0".
+    # "not configured" (empty field) → None → not paused.
+    # "0" (explicit zero) → 0 → facility paused.
+    # is_facility_paused() checks grp_nodes == 0, so None correctly means "not paused".
+    def _int_or_none(fields, idx):
+        return int(fields[idx]) if len(fields) > idx and fields[idx] else None
+
+    def _int_or_zero(fields, idx):
+        return int(fields[idx]) if len(fields) > idx and fields[idx] else 0
+
     result = {
         "account": fields[0] if len(fields) > 0 else "",
         "cluster": fields[1] if len(fields) > 1 else "",
         "grp_tres": fields[2] if len(fields) > 2 else "",
-        "grp_nodes": int(fields[3]) if len(fields) > 3 and fields[3] else 0,
-        "grp_cpus": int(fields[4]) if len(fields) > 4 and fields[4] else 0,
-        "grp_mem_mb": int(fields[5]) if len(fields) > 5 and fields[5] else 0,
+        "grp_nodes": _int_or_none(fields, 3),
+        "grp_cpus": _int_or_zero(fields, 4),
+        "grp_mem_mb": _int_or_zero(fields, 5),
         "max_tres": fields[6] if len(fields) > 6 else "",
-        "max_nodes": int(fields[7]) if len(fields) > 7 and fields[7] else 0,
-        "max_cpus": int(fields[8]) if len(fields) > 8 and fields[8] else 0,
+        "max_nodes": _int_or_zero(fields, 7),
+        "max_cpus": _int_or_zero(fields, 8),
     }
 
     parsed_limits = {
-        "nodes": result["grp_nodes"],
+        "nodes": result["grp_nodes"] or 0,  # None (not configured) treated as 0 for capacity math
         "cpus": result["grp_cpus"],
         "mem_gb": result["grp_mem_mb"] / 1024.0 if result["grp_mem_mb"] > 0 else 0.0,
         "gpus": 0,
@@ -233,8 +243,10 @@ def is_facility_paused(account: str) -> tuple:
         trace_log(f"No parent account found for {account} (tried {parent_account})")
         return (False, None)
 
-    grp_nodes = parent_limits.get("grp_nodes", 0)
+    grp_nodes = parent_limits.get("grp_nodes")
 
+    # grp_nodes=None means the field was not configured (empty sacctmgr output) — not paused.
+    # grp_nodes=0 means explicitly set to zero — facility is paused.
     if grp_nodes == 0:
         reason = f"Facility '{facility}' is paused (parent account '{parent_account}' has GrpNodes=0)"
         return (True, reason)
