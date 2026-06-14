@@ -31,16 +31,16 @@ Parent:  fpd:_regular_@milano        (GrpNodes=0 → facility paused)
 
 ### 1. Function: `is_facility_paused(account: str)`
 
-Located in `kill_preemptable_jobs.py`, this function checks if a facility is paused:
+Located in `slurm/accounts.py`, this function checks if a facility is paused:
 
 ```python
 def is_facility_paused(account: str) -> tuple[bool, Optional[str]]:
     """
     Check if a facility is paused by examining the parent account's GrpNodes.
-    
+
     Args:
         account: Child account string (e.g., "fpd:g4sim@milano")
-        
+
     Returns:
         Tuple of (is_paused: bool, reason: Optional[str])
     """
@@ -55,26 +55,26 @@ def is_facility_paused(account: str) -> tuple[bool, Optional[str]]:
 
 ### 2. Integration in `filter_pending_jobs_by_account_capacity()`
 
-The pause check is integrated early in the job filtering pipeline:
+Located in `kill_preemptable_jobs.py`. The pause check runs early in the job filtering pipeline, before any capacity checks:
 
 ```python
 # First pass: check if facilities are paused, then check capacity
 for account, jobs in pending_jobs_by_account.items():
     facility = get_facility_from_account(account)
-    
+
     # Check facility pause status (cached per facility)
     if facility not in paused_facilities:
         is_paused, pause_reason = is_facility_paused(account)
         paused_facilities[facility] = (is_paused, pause_reason)
-    
+
     is_paused, pause_reason = paused_facilities[facility]
-    
+
     if is_paused:
         # Skip all jobs from paused facilities
         logger.info(f"Skipping account {account}: {pause_reason}")
         # ... add to jobs_in_paused_facilities list
         continue
-    
+
     # Facility not paused - proceed with normal capacity check
     # ...
 ```
@@ -308,19 +308,10 @@ sacctmgr show assoc format=Account --parsable2 | grep "_regular_"
 
 ## Related Files
 
-- **Implementation**: `kill_preemptable_jobs.py`
-  - `is_facility_paused()` - Lines 857-900
-  - `filter_pending_jobs_by_account_capacity()` - Lines 3404+
-
-- **Testing**: `tests/test_facility_pause.py`
-  - Standalone test script for pause detection
-  - Shows parent and child account limits
-  - Interprets pause status
-
-- **Documentation**:
-  - This file: `docs/facility_pause.md`
-  - Main README: `README.md`
-  - Quick Reference: `QUICK_REFERENCE.md`
+- **`slurm/accounts.py`** — `is_facility_paused()`, `get_account_limits()`
+- **`kill_preemptable_jobs.py`** — `filter_pending_jobs_by_account_capacity()` (orchestrates the check)
+- **`tests/test_preemption_logic.py`** — automated tests for `is_facility_paused`
+- **`tests/manual/test_facility_pause.py`** — live-cluster script: shows parent/child account limits and interprets pause status
 
 ## Future Enhancements
 

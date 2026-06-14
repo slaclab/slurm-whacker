@@ -2,7 +2,29 @@
 
 ## Overview
 
-`kill_preemptable_jobs.py` is a Slurm preemption manager. It runs periodically (one-shot or daemonized) to identify pending jobs that are stalled due to resource limits and terminates lower-priority preemptable jobs to free up resources for them.
+slurm-whacker is a Slurm preemption manager. It runs periodically (one-shot or daemonized) to identify pending jobs that are stalled due to resource limits and terminates lower-priority preemptable jobs to free up resources for them.
+
+## Module Structure
+
+```
+kill_preemptable_jobs.py   Orchestrator — run_once(), main(), CLI only
+helpers.py                 Pure parsing utilities (no I/O, no display)
+logging_utils.py           VERBOSITY global, verbose/debug/trace_log, setup_logger
+slurm/
+  commands.py              SlurmCommandError, run_command(), kill_job()
+  accounts.py              get_account_limits/usage, check_account_capacity, is_facility_paused
+  jobs.py                  get_pending_jobs_*, get_preemptable_jobs_*, TRES lookups
+  nodes.py                 expand_nodelist, get_node_memory_info, get_node_job_statistics
+analysis/
+  resources.py             calculate_minimum_jobs_needed, select_jobs_to_terminate,
+                           parse_tres_value, sort_jobs_by_priority, group_jobs_by_partition
+  facilities.py            process_facility_consolidation, analyze_facility_node_distribution
+display/
+  formatting.py            convert_memory_to_gb, format_job_scope, format_account_user, format_partition_qos
+  tables.py                TableColumn, display_table, all display_* functions
+```
+
+Dependency direction: `orchestrator → analysis → slurm → helpers/logging_utils` and `display → helpers/logging_utils`. No cycles.
 
 ---
 
@@ -30,9 +52,13 @@ main()
 │
 ├── [daemonize mode] loop every N seconds
 │
-└── run_once()
+└── run_once()                              kill_preemptable_jobs.py
+    ├── try: _run_once_inner(...)
+    └── except SlurmCommandError → log error, skip iteration (daemon continues)
+
+    _run_once_inner()
     │
-    ├── Step 1: get_pending_jobs_with_assocgrpnodelimit()
+    ├── 1. get_pending_jobs_with_assocgrpnodelimit()   slurm/jobs.py
     │   ├── squeue --states=PENDING
     │   ├── Keep jobs with reason: AssocGrpNodeLimit OR Priority
     │   ├── Exclude QoS containing "preemptable"
@@ -40,88 +66,80 @@ main()
     │   └── Discard non-exclusive Priority jobs
     │       → pending_jobs_by_account: Dict[account → [jobs]]
     │
-    ├── Step 2: filter_pending_jobs_by_account_capacity()
-    │   ├── Check facility pause status (GrpNodes=0 on <facility>:_regular_@<cluster>)
-    │   │   └── Skip all jobs from paused facilities
-    │   ├── check_account_capacity() per account
-    │   │   ├── sacctmgr → account GrpTRES limits (CPUs, mem, GPUs; NOT nodes)
-    │   │   ├── squeue RUNNING → current account usage
-    │   │   └── If account is at/over limit → exclude from actionable jobs
-    │   └── → filtered pending_jobs_by_account (only accounts with room to grow)
+    ├── 2. filter_pending_jobs_by_account_capacity()   kill_preemptable_jobs.py
+    │   ├── is_facility_paused() per facility (cached)         slurm/accounts.py
+    │   │   └── sacctmgr → parent account GrpNodes; 0 = paused, skip facility
+    │   ├── check_account_capacity() per account               slurm/accounts.py
+    │   │   ├── get_account_limits() → sacctmgr GrpTRES (CPUs, mem, GPUs; NOT nodes)
+    │   │   ├── get_account_usage()  → squeue RUNNING current usage
+    │   │   └── At/over limit → exclude from actionable set
+    │   └── → filtered pending_jobs_by_account
     │
-    ├── Step 3: Classify pending jobs
-    │   ├── exclusive_jobs_by_account  (OverSubscribe=USER|NO)
-    │   └── non_exclusive_jobs_by_account
+    ├── 3. Classify: exclusive_jobs_by_account (OverSubscribe=USER|NO)
+    │              vs non_exclusive_jobs_by_account
     │
-    ├── Step 4: [verbose] display_pending_jobs_summary()
+    ├── 4. display_pending_jobs_summary()  [verbose only]       display/tables.py
     │
-    ├── Step 5: process_exclusive_pending_jobs()  [if exclusive jobs exist]
-    │   ├── For each exclusive pending job, get its partition
-    │   ├── get_nodes_with_only_preemptable_jobs(partition)
-    │   │   └── squeue RUNNING on partition → classify each node:
-    │   │       - node has ANY non-preemptable job → excluded
-    │   │       - node has ONLY preemptable jobs   → candidate
-    │   ├── Select best node to clear:
-    │   │   1. Fewest jobs to terminate (least disruptive)
-    │   │   2. Lowest total priority (prefer killing lowest-priority jobs)
+    ├── 5. process_exclusive_pending_jobs()  [if exclusive jobs]  kill_preemptable_jobs.py
+    │   ├── get_nodes_with_only_preemptable_jobs(partition)     slurm/jobs.py
+    │   │   └── squeue RUNNING on partition → each node:
+    │   │       - ANY non-preemptable job → excluded
+    │   │       - ONLY preemptable jobs   → candidate
+    │   ├── Select best node: fewest jobs → lowest total priority
     │   └── → exclusive_jobs_to_terminate: Dict[account → [jobs]]
     │
-    ├── Step 6: Process non-exclusive pending jobs
+    ├── 6. Process non-exclusive pending jobs           kill_preemptable_jobs.py
     │   ├── get_nodes_for_pending_jobs()
-    │   │   ├── squeue RUNNING → find nodes used by matching facilities
-    │   │   ├── Filter to partitions where the facility has pending jobs
+    │   │   ├── get_nodes_by_account()  squeue RUNNING       slurm/jobs.py
+    │   │   ├── Scoped to partitions where facility has pending jobs
     │   │   └── → account_nodes: Dict[account → Set[nodes]]
     │   │
     │   ├── get_and_filter_preemptable_jobs()
-    │   │   ├── get_preemptable_jobs_on_nodes(all_nodes)
-    │   │   │   └── squeue RUNNING --nodelist=... → keep QoS containing "preempt"
-    │   │   ├── Filter to partitions that have pending jobs
-    │   │   └── → preemptable_jobs: List[job]
+    │   │   ├── get_preemptable_jobs_on_nodes(all_nodes)     slurm/jobs.py
+    │   │   │   └── squeue RUNNING --nodelist=... → keep QoS ∋ "preempt"
+    │   │   └── Filter to partitions with pending jobs
     │   │
-    │   ├── get_node_memory_info(all_nodes)
+    │   ├── get_node_memory_info(all_nodes)               slurm/nodes.py
     │   │   ├── sinfo → node partition mapping
-    │   │   └── scontrol show node -o → RealMemory, AllocMem per node
+    │   │   └── scontrol show node -o → RealMemory, AllocMem
     │   │
-    │   └── process_accounts()  [one per account]
-    │       └── process_account(account, pending_jobs, preemptable_jobs, node_mem_info)
-    │           ├── get_account_limits() via sacctmgr
-    │           ├── get_account_usage() via squeue
-    │           ├── sort_jobs_by_priority()  → ascending priority, "default" repo first
+    │   └── process_accounts()                           kill_preemptable_jobs.py
+    │       └── process_account(account, pending, preemptable, node_mem_info)
+    │           ├── get_account_limits()    slurm/accounts.py → sacctmgr
+    │           ├── get_account_usage()     slurm/accounts.py → squeue
+    │           ├── sort_jobs_by_priority() analysis/resources.py
     │           ├── group_jobs_by_partition()
-    │           └── For each partition:
-    │               ├── calculate_minimum_jobs_needed()
-    │               │   ├── STEP 1: Aggregate resource requirements across pending jobs
-    │               │   │   (CPUs/GPUs summed; memory = largest single job, must fit one node)
-    │               │   ├── STEP 2: Per-node memory analysis
-    │               │   │   ├── For each node: free_mem + killable preemptable mem
-    │               │   │   ├── Validate: non-preemptable + pending job ≤ node capacity
-    │               │   │   └── Select best node (fewest kills needed)
-    │               │   ├── STEP 3: CPU & GPU analysis (aggregate across nodes)
-    │               │   │   └── Iterate sorted preemptable jobs until CPUs + GPUs satisfied
-    │               │   └── STEP 4: Determine minimum job set
-    │               │       max(jobs_for_cpu, jobs_for_mem, jobs_for_gpu)
-    │               │       If any resource cannot be satisfied → return 0 (kill nothing)
+    │           └── Per partition:
+    │               ├── calculate_minimum_jobs_needed()  analysis/resources.py
+    │               │   ├── Phase 1: Aggregate resource targets
+    │               │   │   CPUs/GPUs summed; memory = largest job (must fit one node)
+    │               │   ├── Phase 2: Per-node memory analysis
+    │               │   │   free_mem + killable preemptable mem on each node
+    │               │   │   Validate: non-preemptable + pending job ≤ node total
+    │               │   │   Select best node (fewest kills)
+    │               │   ├── Phase 3: CPU & GPU analysis (aggregate across nodes)
+    │               │   └── Phase 4: min_jobs = max(jobs_for_cpu, jobs_for_mem, jobs_for_gpu)
+    │               │       Any resource unsatisfiable → return insufficient flag
     │               │
-    │               └── select_jobs_to_terminate()
-    │                   ├── If insufficient_mem|cpus|gpus → return [] (abort)
-    │                   ├── Add jobs required for memory (must be on best_node_for_mem)
-    │                   ├── If memory jobs alone cover CPU+GPU → done
-    │                   ├── Else try to satisfy remaining on single node
-    │                   └── Fall back to multi-node viable nodes only
+    │               └── select_jobs_to_terminate()      analysis/resources.py
+    │                   ├── insufficient_mem|cpus|gpus → return [] (kill nothing)
+    │                   ├── Add jobs needed for memory (must be on best_node_for_mem)
+    │                   ├── If memory jobs cover CPU+GPU too → done
+    │                   └── Otherwise add more from same/viable nodes
     │
-    ├── Step 7: Merge exclusive + non-exclusive termination lists (deduplicate by job_id)
+    ├── 7. Merge exclusive + non-exclusive lists (deduplicate by job_id)
     │
-    ├── Step 8: process_facility_consolidation()  [informational, no kills]
-    │   └── Analyze node fragmentation across accounts within same facility
+    ├── 8. process_facility_consolidation()  [informational]  analysis/facilities.py
+    │   └── Node fragmentation analysis per facility (no kill decisions)
     │
-    ├── Step 9: display_summary()
-    ├── Step 10: display_consolidated_preemptable_jobs()
+    ├── 9.  display_summary()                         display/tables.py
+    ├── 10. display_consolidated_preemptable_jobs()   display/tables.py
     │
-    └── Step 11: execute_account_terminations()
+    └── 11. execute_account_terminations()            kill_preemptable_jobs.py
         ├── Deduplicate candidates across accounts
         ├── Cap at --max-jobs-to-terminate (default 10)
-        ├── Log causal intent: which pending jobs each cancellation serves
-        └── scancel <job_id>  [skipped if --dry-run]
+        ├── Log causal intent (which pending jobs each cancellation serves)
+        └── kill_job() → scancel <job_id>  [skipped if --dry-run]  slurm/commands.py
 ```
 
 ---

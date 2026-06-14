@@ -1,204 +1,140 @@
-# Quick Reference Guide
+# Quick Reference
 
 ## Account Format
 
-Slurm accounts use the format: `<facility>:<repo>@<cluster>`
-
-Examples:
-- `fpd:g4sim@milano`
-- `fpd:repo1@roma`
-- `atlas:data@generic`
-
-## Matching Modes
-
-### 🏢 Facility Matching (Default - Recommended)
-
-**Command:**
-```bash
-make dry-run
-# or
-python kill_preemptable_jobs.py --dry-run
+```
+<facility>:<repo>@<cluster>
 ```
 
-**Behavior:**
-- Matches by facility only (part before `:`)
-- Broader scope - affects all repos in facility
-- Example: `fpd:g4sim@milano` matches ALL `fpd:*` accounts
-- **This is the DEFAULT behavior**
+Examples: `fpd:g4sim@milano`, `atlas:data@roma`, `ad:default@ampere`
 
-**Use when:**
-- You want to clear resources across entire facility (most common)
-- Multiple repos in same facility need resources
-- You need effective resource cleanup
-- Default choice for most situations
+The facility (prefix before `:`) is the primary grouping key. `<facility>:default@...` accounts are excluded from preemption triggers.
 
 ---
 
-### 🎯 Full Account Matching (Use for Precision)
+## Common Commands
 
-**Command:**
+### Dry-run (always start here)
+
 ```bash
-make dry-run-full-account
-# or
-python kill_preemptable_jobs.py --dry-run --match-full-account
+make dry-run       # summaries only
+make dry-run-v     # + resource tables
+make dry-run-vv    # + debug analysis logs
 ```
 
-**Behavior:**
-- Matches complete account string exactly
-- Narrower scope - most precise option
-- Example: `fpd:g4sim@milano` only matches `fpd:g4sim@milano`
-
-**Use when:**
-- You need precise control over specific repo
-- You want to minimize impact scope
-- You're targeting a specific account issue
-- You understand the narrower scope may be less effective
-
----
-
-## Quick Commands
-
-### Safe Testing (Always Start Here!)
+### Execute (kills jobs)
 
 ```bash
-# Facility matching (default - broader)
-make dry-run              # Summaries only
-make dry-run-v            # Summaries + tables
-make dry-run-vv           # Summaries + tables + debug
-
-# Full account matching (narrower)
-make dry-run-full-account
+make run           # summaries only
+make run-v         # + resource tables
+make run-vv        # + debug analysis logs
 ```
 
-### Execution (Will Kill Jobs!)
+### Daemon mode
 
 ```bash
-# Facility matching (default - recommended)
-make run                  # Summaries only
-make run-v                # Summaries + tables
-make run-vv               # Summaries + tables + debug
+python kill_preemptable_jobs.py --daemonize 60    # loop every 60s
+python kill_preemptable_jobs.py --daemonize       # default: 60s interval
+```
 
-# Full account matching (narrower scope)
-make run-full-account
+### Tests
+
+```bash
+make test          # 147 automated tests, no Slurm required
 ```
 
 ---
 
 ## Verbosity Levels
 
-Control how much output you see:
+| Flag | What you see |
+|---|---|
+| _(none)_ | Summaries and key status lines only — recommended for daemon mode |
+| `-v` | + Resource tables, pending job details, node breakdowns |
+| `-vv` | + Debug logs: resource calculations, account analysis, decision logic |
+| `-vvv` | + Trace logs: every Slurm command executed |
 
-- **No flag** (default): Summaries only (~47 lines) - Recommended for regular use
-- **`-v`**: Summaries + tables (~67 lines) - See resource breakdowns
-- **`-vv`**: Everything including debug (~154+ lines) - Troubleshooting
+---
+
+## All CLI Options
+
+```
+--dry-run                        Show decisions without killing anything
+-v / -vv / -vvv                  Increase verbosity (repeatable)
+--daemonize [SECONDS]            Run continuously (default interval: 60s)
+--disable-exclusive-processing   Skip full-node-clear path for exclusive jobs
+--disable-grpnodelimit-processing  Skip AssocGrpNodeLimit pending job path
+--max-jobs-to-terminate N        Cap scancel calls per run (default: 10)
+```
+
+---
+
+## What Gets Killed
+
+- Only jobs with QoS containing `"preempt"` (case-insensitive)
+- Lowest priority first; `default` repo before other repos at equal priority
+- Only on nodes/partitions relevant to the pending jobs being served
+
+## What Never Gets Killed
+
+- Jobs with non-preemptable QoS
+- Jobs in `<facility>:default@...` accounts (these don't trigger analysis either)
+- Jobs in paused facilities (`GrpNodes=0` on parent account)
+
+---
+
+## Facility Pause
+
+To stop slurm-whacker from processing a facility (e.g. it has overrun external limits):
 
 ```bash
-# Minimal output (default)
-make dry-run
+# Pause — slurm-whacker will skip all pending jobs from this facility
+sacctmgr modify account fpd:_regular_@milano set GrpNodes=0
 
-# Show tables with resource details
-make dry-run-v
-
-# Full debug output
-make dry-run-vv
+# Unpause
+sacctmgr modify account fpd:_regular_@milano set GrpNodes=-1
 ```
 
----
-
-## Decision Tree
-
-```
-Start: Need to free resources?
-│
-├─► Want to clear resources across entire facility?
-│   └─► Use: make dry-run (DEFAULT - facility matching)
-│
-├─► Need precise control over specific repo only?
-│   └─► Use: make dry-run-full-account (full account matching)
-│
-└─► Not sure?
-    └─► Start with: make dry-run (default is usually best)
-```
-
----
-
-## Safety Checklist
-
-Before executing (not dry-run):
-
-- [ ] Tested with `--dry-run` first
-- [ ] Reviewed list of jobs to be killed
-- [ ] Confirmed correct matching mode (facility vs full account)
-- [ ] Understand impact scope (facility = broader, full account = narrower)
-- [ ] Have necessary permissions
-
----
-
-## Examples
-
-### Example 1: Clear Facility Resources (Most Common)
-```bash
-# Pending jobs: fpd:g4sim@milano
-# Want to kill: All fpd:* preemptable jobs (any repo in facility)
-
-make dry-run           # Test (default behavior)
-make run               # Execute
-```
-
-### Example 2: Precise Repo Targeting
-```bash
-# Pending jobs: fpd:g4sim@milano
-# Want to kill: Only fpd:g4sim@milano preemptable jobs
-
-make dry-run-full-account  # Test
-make run-full-account      # Execute
-```
-
----
-
-## Comparison Table
-
-| Feature | Facility Matching (Default) | Full Account Matching |
-|---------|----------------------------|----------------------|
-| Scope | Broader (all repos in facility) | Narrower (specific repo) |
-| Flag | None (default) | `--match-full-account` |
-| Example Match | `fpd:*` | `fpd:g4sim@milano` only |
-| Use Case | Clear facility resources | Precise repo control |
-| Effectiveness | More effective | May be limited |
-| Make Target | `make run` | `make run-full-account` |
+See `docs/facility_pause.md` for full details.
 
 ---
 
 ## Troubleshooting
 
-**Q: Nothing happens / No jobs found**
-- Check if there are pending jobs with `AssocGrpNodeLimit`
-- Run with `--verbose` to see debug info
-- Verify account names match expected format
+**Nothing happens / no jobs found**
+- Check for pending jobs: `squeue --states=PENDING --format="%i %r %q" | grep AssocGrpNodeLimit`
+- Run with `-v` to see filtering steps
+- Verify account format: should be `<facility>:<repo>@<cluster>`
 
-**Q: Not enough jobs being targeted**
-- You might be using `--match-full-account` when you need facility matching
-- Remove `--match-full-account` flag or use `make dry-run` instead
-- Default facility matching is usually more effective
+**Fewer jobs targeted than expected**
+- Check if the relevant facility is paused: `sacctmgr show assoc format=Account,GrpNodes --parsable2 | grep "_regular_"`
+- Check if the account is already at/over its TRES limit (shown in `-v` capacity table)
+- Run with `-vv` to see the resource calculations per partition
 
-**Q: Want to see what's happening**
-- Use `-v` for tables or `-vv` for full debug
-- Example: `make dry-run-v` or `make dry-run-vv`
-
-**Q: Which mode should I use?**
-- Default (facility matching) is recommended for most cases
-- Use `--match-full-account` only when you need precise control
+**Want to limit impact**
+- Use `--max-jobs-to-terminate N` to cap kills per run (default: 10)
+- Use `--disable-exclusive-processing` to skip the full-node-clear path
+- Use `--disable-grpnodelimit-processing` to skip AssocGrpNodeLimit jobs
 
 ---
 
-## Remember
+## Key Log Lines to Watch
 
-⚠️ **ALWAYS** test with `--dry-run` first!
+```bash
+# Run lifecycle
+grep "slurm_whacker_start\|slurm_whacker_complete" slurm-whacker.log
 
-🏢 **Default is facility matching** - Broader scope, more effective
+# What got killed and why
+grep "job_canceled\|job_cancel_failed" slurm-whacker.log
 
-🎯 **Full account matching is narrower** - Use only when needed
+# Paused facilities
+grep "Skipping account" slurm-whacker.log
 
-📊 **Check the output** - Review job lists before executing
+# Accounts at resource limit
+grep "process_account.*at_limit=true" slurm-whacker.log
 
-💡 **When in doubt** - Use the default (facility matching)
+# Overall termination count
+grep "termination_result" slurm-whacker.log
+```
+
+See `docs/log_parsing_examples.md` for comprehensive grep/awk patterns.

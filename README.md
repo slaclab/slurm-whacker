@@ -1,349 +1,173 @@
-# Slurm Whacker
+# slurm-whacker
 
-A Python tool to manage preemptable Slurm jobs that are blocking pending jobs due to `AssocGrpNodeLimit` constraints.
+A Python tool to manage preemptable Slurm jobs blocking pending jobs due to `AssocGrpNodeLimit` or exclusive `Priority` constraints.
 
-## Overview
+slurm-whacker runs periodically — one-shot or as a daemon — to identify pending jobs stalled on resource limits and terminates the lowest-priority preemptable jobs to free space for them.
 
-This script identifies pending jobs blocked by `AssocGrpNodeLimit` and finds preemptable jobs running on nodes used by the same accounts. It then kills the lowest-priority preemptable jobs to free up resources.
-
-This script is an interim fix whilst we work on a more permanent solution with SchedMD whereby `AssocGrpNodeLimit` blocked jobs do not appear to preempt jobs even though they should.
-
-**Slurm Account Name Format**: Accounts are expected in format `<facility>:<repo>` or `<facility>:<repo>@<cluster>` (e.g., `fpd:g4sim@milano`).
-
-## Features
-
-- 🔍 Identifies pending jobs blocked by `AssocGrpNodeLimit`
-- 🎯 Finds preemptable jobs on nodes where the pending job's facility already have running jobs
-- 📊 Kills lowest priority first, then prefers 'default' repos
-- 🔒 Dry-run mode for safe testing
-- 🏢 Facility-based consolidation analysis to identify node sharing patterns
-- 📈 Fragmentation scoring to assess resource utilization efficiency
+> This is an interim solution while working with SchedMD on a permanent fix for `AssocGrpNodeLimit`-blocked jobs not triggering Slurm's native preemption.
 
 ## Requirements
 
 - Python 3.9+
-- Slurm workload manager (with `squeue`, `scontrol`, and `scancel` commands)
-- Access permissions to query and cancel Slurm jobs
+- Slurm (`squeue`, `scontrol`, `sacctmgr`, `sinfo`, `scancel` in PATH)
+- Read permission for all accounts; cancel permission for preemptable jobs
 
 ## Setup
 
-### Quick Start
-
-Use the provided Makefile to set up everything automatically:
-
 ```bash
-# Create virtual environment and install dependencies
-make
-
-# Or explicitly:
-make dev
+make          # create venv, install dependencies
+make test     # run automated test suite (no Slurm required)
 ```
 
 ## Usage
 
-### Using Make (Recommended)
+**Always dry-run first.** Dry-run shows exactly which jobs would be killed without touching anything.
 
 ```bash
-# Dry-run mode (safe - shows what would be done)
-# Default: facility matching
-make dry-run
+# Dry-run: see what would happen
+make dry-run          # summaries only
+make dry-run-v        # summaries + resource tables
+make dry-run-vv       # summaries + tables + debug logs
 
-# Dry-run with verbose logging
-make dry-run-verbose
-
-# Actually kill jobs (facility matching - default)
+# Execute: actually kill jobs
 make run
-
-# Run with verbose logging
-make run-verbose
-
-# Show all available commands
-make help
+make run-v
+make run-vv
 ```
 
-### Direct Python Usage
+Or directly:
 
 ```bash
-# Activate virtual environment first
 source venv/bin/activate
-
-# Show help
 python kill_preemptable_jobs.py --help
-
-# Dry-run mode (default: facility matching)
-python kill_preemptable_jobs.py --dry-run
-
-# Dry-run with tables (shows resource details)
 python kill_preemptable_jobs.py --dry-run -v
-
-# Dry-run with full debug logging
-python kill_preemptable_jobs.py --dry-run -vv
-
-# Actually kill jobs (default: facility matching)
-python kill_preemptable_jobs.py
-
-# Kill jobs with tables
-python kill_preemptable_jobs.py -v
-
-# Kill jobs with full debug logging
-python kill_preemptable_jobs.py -vv
+python kill_preemptable_jobs.py --daemonize 60     # loop every 60s
 ```
 
-## Command Line Options
+## CLI Options
 
-- `--dry-run`: Show what would be done without actually killing jobs
-- `--verbose` / `-v`: Control output verbosity (can be repeated)
-  - **No flag** (default): Show only summaries and key status messages
-  - **`-v`**: Show summaries + detailed tables (resource breakdowns, job lists)
-  - **`-vv`**: Show summaries + tables + debug logs (all Slurm commands, data processing)
-
-### Verbosity Examples
-
-```bash
-# Minimal output - just summaries (47 lines)
-python kill_preemptable_jobs.py --dry-run
-
-# Moderate output - summaries + tables (67 lines)
-python kill_preemptable_jobs.py --dry-run -v
-
-# Full output - everything including debug info (154+ lines)
-python kill_preemptable_jobs.py --dry-run -vv
-```
+| Flag | Default | Effect |
+|---|---|---|
+| `--dry-run` | off | Log decisions without calling `scancel` |
+| `-v` / `-vv` / `-vvv` | off | Verbosity: tables → debug analysis → trace commands |
+| `--daemonize [SECONDS]` | off | Run continuously, sleeping N seconds between iterations (default: 60) |
+| `--disable-exclusive-processing` | off | Skip the exclusive-job / full-node-clear path |
+| `--disable-grpnodelimit-processing` | off | Skip the `AssocGrpNodeLimit` pending job path |
+| `--max-jobs-to-terminate` | 10 | Hard cap on `scancel` calls per run |
 
 ## How It Works
 
-### Processing Pipeline
+### Which jobs trigger analysis
 
-The tool follows an 11-step pipeline to manage preemptable jobs:
+| Trigger | Condition |
+|---|---|
+| `AssocGrpNodeLimit` | Pending job's wait reason contains `AssocGrpNodeLimit`; QoS does **not** contain `preempt` |
+| `Priority` (exclusive only) | Wait reason is exactly `Priority`; QoS is non-preemptable; `OverSubscribe=USER` or `NO` |
 
-#### Steps 1-6: Data Collection
-1. **Query Pending Jobs**: Finds all pending non-preemptable jobs with `AssocGrpNodeLimit` reason
-2. **Filter by Account Capacity**: Validates pending jobs against account capacity
-3. **Display Pending Jobs Summary**: Shows summary by facility
-4. **Find Occupied Nodes**: Locates all nodes needed for pending jobs
-5. **Locate Preemptable Jobs**: Finds all running preemptable jobs on those nodes
-6. **Get Node Memory Information**: Collects memory constraints for resource calculations
+`<facility>:default@<cluster>` accounts are always excluded — those jobs don't count against `AssocGrpNodeLimit`.
 
-#### Step 7: Account-Based Processing
-- Process each account independently based on account limits and usage
-- Calculate resource requirements per partition
-- Determine jobs to terminate based on account limits
-- Sort by priority (lowest first), then prefer 'default' repos
-- Generate account results with kill decisions
+### Which jobs are eligible for termination
 
-#### Step 8: Facility-Based Processing
-- Group accounts by facility prefix (e.g., `fpd:g4sim`, `fpd:analysis` → facility `fpd`)
-- Analyze node distribution across accounts within each facility
-- Calculate fragmentation scores (0.0-1.0) indicating node sharing
-- Identify consolidation opportunities where multiple accounts share nodes
-- Display multi-account node details for visibility
+Any running job whose QoS contains `"preempt"` (case-insensitive).
 
-**Fragmentation Score Interpretation:**
-- **< 0.1**: Low fragmentation (excellent consolidation)
-- **0.1 - 0.3**: Moderate fragmentation (some sharing)
-- **> 0.3**: High fragmentation (many nodes shared across accounts)
-
-#### Step 9: Cross-Account Summary
-- Display total statistics across all accounts
-- Show per-account breakdown of kill decisions
-
-#### Step 10: Display All Jobs by Account
-- Show detailed job listings grouped by account
-- Mark jobs to be killed vs preserved
-
-#### Step 11: Execute Terminations
-- Cancel minimum number of preemptable jobs to free required resources
-- Or perform dry-run to show what would be done
-
-### Visual Workflow
+### Processing pipeline
 
 ```
-┌─────────────────────────────────────────────────────────────────┐
-│ Steps 1-6: Data Collection                                      │
-│ • Get pending jobs with AssocGrpNodeLimit                       │
-│ • Filter by account capacity                                    │
-│ • Get nodes for pending jobs                                    │
-│ • Get and filter preemptable jobs                               │
-│ • Get node memory information                                   │
-└─────────────────────────────────────────────────────────────────┘
-                              ↓
-┌─────────────────────────────────────────────────────────────────┐
-│ Step 7: ACCOUNT-BASED PROCESSING                                │
-│ • Process each account independently                            │
-│ • Calculate resource requirements per partition                 │
-│ • Determine jobs to terminate based on account limits           │
-│ • Generate account_results list                                 │
-└─────────────────────────────────────────────────────────────────┘
-                              ↓
-┌─────────────────────────────────────────────────────────────────┐
-│ Step 8: FACILITY-BASED PROCESSING                               │
-│ • Group accounts by facility prefix                             │
-│ • Analyze node distribution per facility                        │
-│ • Calculate fragmentation scores                                │
-│ • Identify consolidation opportunities                          │
-│ • Display multi-account node details                            │
-└─────────────────────────────────────────────────────────────────┘
-                              ↓
-┌─────────────────────────────────────────────────────────────────┐
-│ Step 9: CROSS-ACCOUNT SUMMARY                                   │
-│ • Display total statistics across all accounts                  │
-│ • Show per-account breakdown of kill decisions                  │
-└─────────────────────────────────────────────────────────────────┘
-                              ↓
-┌─────────────────────────────────────────────────────────────────┐
-│ Step 10: Display All Jobs by Account                            │
-│ • Show detailed job listings                                    │
-│ • Mark jobs to be killed vs preserved                           │
-└─────────────────────────────────────────────────────────────────┘
-                              ↓
-┌─────────────────────────────────────────────────────────────────┐
-│ Step 11: Execute Terminations                                   │
-│ • Kill jobs (or dry-run)                                        │
-└─────────────────────────────────────────────────────────────────┘
+1. Query pending jobs (squeue PENDING → AssocGrpNodeLimit + exclusive Priority)
+2. Filter by account capacity
+   ├─ Check facility pause status (GrpNodes=0 on <facility>:_regular_@<cluster> → skip)
+   └─ Check account TRES limits — skip accounts already at/over limit
+3. Classify: exclusive jobs vs non-exclusive jobs
+4. [exclusive path] Find nodes with only preemptable jobs; clear the least-disruptive one
+5. [non-exclusive path]
+   ├─ Find nodes used by pending accounts (partition-scoped)
+   ├─ Get preemptable jobs on those nodes
+   ├─ Get node memory info (scontrol)
+   └─ Per account, per partition: calculate minimum kills needed
+        CPUs/GPUs: summed across nodes
+        Memory:    largest job must fit on a single node after preemption
+6. Merge exclusive + non-exclusive termination lists (deduplicate)
+7. Cap at --max-jobs-to-terminate; log causal intent; scancel (or dry-run)
 ```
 
-## Facility-Based Consolidation Analysis
+### Priority ordering
 
-### What is a Facility?
+Preemptable jobs are sorted: **lowest priority first**, then `default` repo before other repos at equal priority.
 
-In the account naming convention `<facility>:<repo>@<partition>`, the **facility** is the prefix before the colon. For example:
-- In `fpd:g4sim@milano`: `fpd` is the facility, `g4sim` is the repo, `milano` is the partition
-- Multiple accounts can share the same facility: `fpd:g4sim`, `fpd:analysis`, `fpd:simulation`
+### Facility pause
 
-### Node Distribution Analysis
+A facility can be paused by setting `GrpNodes=0` on its parent account (`<facility>:_regular_@<cluster>`). slurm-whacker detects this and skips all pending jobs from that facility — no preemption is triggered for work that can't run anyway.
 
-The facility-based processing analyzes how jobs are distributed across nodes:
+```bash
+# Pause
+sacctmgr modify account fpd:_regular_@milano set GrpNodes=0
 
-- **Single-account nodes**: Nodes where all jobs belong to one account (optimal consolidation)
-- **Multi-account nodes**: Nodes shared by multiple accounts from the same facility (fragmentation)
-
-### Example Output
-
-```
-================================================================================
-FACILITY-BASED PROCESSING
-================================================================================
-Analyzing job placement by facility to identify consolidation opportunities.
-
-Found 2 unique facility/facilities: atlas, fpd
-
-----------------------------------------------------------------------------------------------------
-FACILITY: fpd
-----------------------------------------------------------------------------------------------------
-Accounts in facility: 3
-  → fpd:g4sim@milano
-  → fpd:analysis@milano
-  → fpd:simulation@milano
-
-Total pending jobs: 45
-Total preemptable jobs: 120
-Total jobs to kill (from account-based): 25
-
-Node Distribution Analysis:
-  → Total nodes in use: 50
-  → Nodes with single account: 35 (70.0%)
-  → Nodes with multiple accounts: 15 (30.0%)
-  → Fragmentation score: 0.30
-
-⚠️  High fragmentation detected - multiple accounts sharing many nodes
-
-Nodes with multiple accounts (consolidation opportunities):
-  → node001: 2 accounts (fpd:g4sim@milano, fpd:analysis@milano), 8 jobs
-  → node015: 2 accounts (fpd:analysis@milano, fpd:simulation@milano), 6 jobs
-  → node023: 3 accounts (fpd:g4sim@milano, fpd:analysis@milano, fpd:simulation@milano), 12 jobs
-  ... and 12 more nodes
+# Unpause
+sacctmgr modify account fpd:_regular_@milano set GrpNodes=-1
 ```
 
-### Benefits
+See [`docs/facility_pause.md`](docs/facility_pause.md) for details.
 
-1. **Visibility**: Provides insights into resource fragmentation at the facility level
-2. **Planning**: Helps administrators understand consolidation opportunities
-3. **Efficiency**: Identifies cases where better job placement could improve resource utilization
-4. **Debugging**: Helps diagnose scheduling inefficiencies related to node sharing
+## Account Name Format
 
-### Design Considerations
+`<facility>:<repo>@<cluster>` — e.g. `fpd:g4sim@milano`
 
-- **Non-Invasive**: Currently read-only analysis that doesn't modify kill decisions
-- **Facility-Aware**: Respects the facility grouping implicit in account names
-- **Partition-Aware**: Maintains partition boundaries (jobs only analyzed within their partition)
-
-### Future Enhancement Opportunities
-
-While the current implementation focuses on analysis and reporting, future enhancements could include:
-- Active consolidation that modifies kill decisions to prioritize better facility-level consolidation
-- Node affinity preferences when selecting which preemptable jobs to kill
-- Facility-level bin packing to optimize job placement
-- Cross-account coordination within facilities
+The **facility** prefix is the primary grouping key. The **repo** distinguishes workloads within a facility. `<facility>:default@...` accounts are never preemption triggers.
 
 ## Resource Calculation
 
-- **CPUs & GPUs**: Aggregated across nodes (can be summed across all jobs)
-- **Memory**: Per-node constraint (uses largest job, as jobs can run on different nodes)
-- The script kills the minimum number of preemptable jobs needed to satisfy resource requirements
+- **CPUs & GPUs**: Aggregated across all nodes (a job may span multiple nodes)
+- **Memory**: Per-node constraint — the largest pending job's memory must fit on one node after preemption, alongside remaining non-preemptable work
 
-## Makefile Targets
-
-### Setup
-- `make` or `make venv` - Create virtual environment and install dependencies
-- `make install` - Install/update dependencies in existing venv
-
-### Dry-run (Safe Testing)
-- `make dry-run` - Run in dry-run mode with facility matching (default)
-- `make dry-run-verbose` - Run in dry-run mode with debug logging (facility)
-- `make dry-run-full-account` - Run in dry-run mode with full account matching
-- `make dry-run-full-account-verbose` - Run in dry-run mode with full account matching & verbose
-
-### Execute (Will Kill Jobs)
-- `make run` - Run with facility matching and kill jobs (default)
-- `make run-verbose` - Run with facility matching & verbose logging
-- `make run-full-account` - Run with full account matching and kill jobs (narrower scope)
-- `make run-full-account-verbose` - Run with full account matching & verbose logging
-
-### Maintenance
-- `make clean` - Remove virtual environment and cache files
-- `make help` - Show help message
-
-## Development
-
-### Project Structure
+## Project Structure
 
 ```
 slurm-whacker/
-├── kill_preemptable_jobs.py  # Main script
-├── requirements.txt           # Python dependencies
-├── Makefile                   # Build automation
-├── README.md                  # This file
-├── CHANGELOG.md               # Version history
-├── QUICK_REFERENCE.md         # Quick usage guide
-└── TESTING.md                 # Testing guide
+├── kill_preemptable_jobs.py   # Orchestrator: run_once(), main(), CLI
+├── helpers.py                 # Pure parsing utilities (no I/O)
+├── logging_utils.py           # VERBOSITY global, log helpers, setup_logger
+├── slurm/
+│   ├── commands.py            # SlurmCommandError, run_command(), kill_job()
+│   ├── accounts.py            # get_account_limits/usage, check_account_capacity, is_facility_paused
+│   ├── jobs.py                # get_pending_jobs_*, get_preemptable_jobs_*, TRES lookups
+│   └── nodes.py               # expand_nodelist, get_node_memory_info, get_node_job_statistics
+├── analysis/
+│   ├── resources.py           # calculate_minimum_jobs_needed, select_jobs_to_terminate
+│   └── facilities.py          # process_facility_consolidation, fragmentation analysis
+├── display/
+│   ├── formatting.py          # format_job_scope, format_account_user, convert_memory_to_gb
+│   └── tables.py              # TableColumn, display_table, all display_* functions
+├── tests/
+│   ├── conftest.py            # autouse fixture (global state reset), shared helpers
+│   ├── test_helpers.py        # Pure parser unit tests
+│   ├── test_calculate_minimum.py  # Resource analysis engine (all branches)
+│   ├── test_select_jobs_to_terminate.py
+│   ├── test_node_capacity_check.py
+│   ├── test_business_logic.py # End-to-end preemption decisions (mocked Slurm I/O)
+│   ├── test_preemption_logic.py   # check_account_capacity, kill_job, exclusive path
+│   ├── test_run_command.py    # SlurmCommandError, timeout, run_once resilience
+│   └── manual/                # Live-cluster scripts (not collected by pytest)
+├── docs/
+│   ├── ARCHITECTURE.md        # Logic flow diagram and design decisions
+│   ├── facility_pause.md      # Facility pause: operations guide
+│   ├── logging_scope_tokens.md # Log format reference
+│   └── log_parsing_examples.md # Grep/awk patterns for log analysis
+├── requirements.txt
+├── requirements-dev.txt       # + pytest, pytest-mock
+├── Makefile
+└── TESTING.md                 # Test suite guide
 ```
 
-### Dependencies
+## Dependencies
 
-- **click** (>=8.0.4,<8.1.0) - Command line interface framework
-- **loguru** (>=0.7.0) - Beautiful logging with colors
-- **python-hostlist** (>=1.21) - Slurm hostlist parsing for performance optimization
-
-### Cleaning Up
-
-```bash
-# Remove virtual environment and cache files
-make clean
-```
+- **click** `>=8.0.4,<8.1.0` — CLI framework
+- **loguru** `>=0.7.0` — structured logging with colour
+- **python-hostlist** `>=1.21` — fast Slurm nodelist parsing (subprocess fallback if absent)
 
 ## Safety Notes
 
-- ⚠️ **Always use `--dry-run` first** to see what will be affected
-- 🏢 **Facility matching is the default** - this affects all repos in the facility
-- Only preemptable jobs (QoS "preemptable") will be targeted
-- Jobs are killed in priority order (lowest priority first), with 'default' repos preferred
-- 'default' repos are killed before other repos at the same priority level
-- Failed cancellations are logged but don't stop the process
-
-## License
-
-This tool is provided as-is for managing Slurm workloads.
-
-## Contributing
-
-Feel free to submit issues or pull requests for improvements.
+- Always use `--dry-run` first and review the job list before executing
+- Only jobs with QoS containing `"preempt"` are ever targeted
+- `--max-jobs-to-terminate` (default 10) limits blast radius per run
+- Failed `scancel` calls are logged but do not abort the run
+- Slurm command timeouts (default 30s) raise `SlurmCommandError`; a failed iteration is logged and the daemon continues
