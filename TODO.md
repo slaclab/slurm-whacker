@@ -7,12 +7,12 @@
 | [003](todo/003-slurm-command-error.md) | SlurmCommandError + subprocess timeout | 🟠 P1 | ✅ Complete | main | — |
 | [004](todo/004-test-suite.md) | Automated test suite (pytest) | 🟠 P1 | ✅ Complete | main | — |
 | [005](todo/005-metrics-export.md) | Structured metrics / observability export | 🟡 P2 | ⬜ Open | — | — |
-| [006](todo/006-scontrol-cache.md) | Cache `scontrol show job -o` per cycle | 🟠 P1 | 📋 Preparing | — | — |
-| [007](todo/007-cache-limits-usage.md) | Pass cached account limits/usage into process_account | 🟠 P1 | 📋 Preparing | — | — |
-| [008](todo/008-batch-account-usage.md) | Batch account usage into one squeue call | 🟡 P2 | 📋 Preparing | — | — |
-| [009](todo/009-batch-sacctmgr.md) | Batch sacctmgr account limits into one call | 🟡 P2 | 📋 Preparing | — | — |
-| [010](todo/010-precompute-parse-account.md) | Precompute parse_account in sort key functions | 🟢 P3 | 📋 Preparing | — | — |
-| [011](todo/011-reuse-jobs-by-node.md) | Reuse jobs_by_node between calculate and select | 🟢 P3 | 📋 Preparing | — | — |
+| [006](todo/006-scontrol-cache.md) | Cache `scontrol show job -o` per cycle | 🟠 P1 | ⬜ Open | — | — |
+| [007](todo/007-cache-limits-usage.md) | Pass cached account limits/usage into process_account | 🟠 P1 | ⬜ Open | — | — |
+| [008](todo/008-batch-account-usage.md) | Batch account usage into one squeue call | 🟡 P2 | ⬜ Open | — | — |
+| [009](todo/009-batch-sacctmgr.md) | Batch sacctmgr account limits into one call | 🟡 P2 | ⬜ Open | — | — |
+| [010](todo/010-precompute-parse-account.md) | Precompute parse_account in sort key functions | 🟢 P3 | ⬜ Open | — | — |
+| [011](todo/011-reuse-jobs-by-node.md) | Reuse jobs_by_node between calculate and select | 🟢 P3 | ⬜ Open | — | — |
 
 **Summary:** 4 complete · 7 open
 
