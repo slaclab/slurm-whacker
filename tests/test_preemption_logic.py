@@ -69,52 +69,52 @@ def make_account_result(account="fpd:g4sim@milano", jobs_to_terminate=None, inte
 
 class TestCheckAccountCapacity:
     def test_has_capacity_when_within_limits(self, mocker):
-        mocker.patch("kill_preemptable_jobs.get_account_limits", return_value=make_limits(cpus=240))
-        mocker.patch("kill_preemptable_jobs.get_account_usage", return_value=make_usage(cpus=192))
+        mocker.patch("slurm.accounts.get_account_limits", return_value=make_limits(cpus=240))
+        mocker.patch("slurm.accounts.get_account_usage", return_value=make_usage(cpus=192))
         result = kjp.check_account_capacity("fpd:g4sim@milano", make_pending(cpus="48"))
         assert result["has_capacity"] is True
         assert result["blocking_resources"] == []
 
     def test_no_capacity_when_cpu_limit_exceeded(self, mocker):
-        mocker.patch("kill_preemptable_jobs.get_account_limits", return_value=make_limits(cpus=240))
+        mocker.patch("slurm.accounts.get_account_limits", return_value=make_limits(cpus=240))
         # 200 used + 48 requested = 248 > 240
-        mocker.patch("kill_preemptable_jobs.get_account_usage", return_value=make_usage(cpus=200))
+        mocker.patch("slurm.accounts.get_account_usage", return_value=make_usage(cpus=200))
         result = kjp.check_account_capacity("fpd:g4sim@milano", make_pending(cpus="48"))
         assert result["has_capacity"] is False
         assert "cpus" in result["blocking_resources"]
 
     def test_no_capacity_when_gpu_limit_exceeded(self, mocker):
-        mocker.patch("kill_preemptable_jobs.get_account_limits", return_value=make_limits(gpus=8))
+        mocker.patch("slurm.accounts.get_account_limits", return_value=make_limits(gpus=8))
         # 6 used + 4 requested = 10 > 8
-        mocker.patch("kill_preemptable_jobs.get_account_usage", return_value=make_usage(gpus=6))
+        mocker.patch("slurm.accounts.get_account_usage", return_value=make_usage(gpus=6))
         result = kjp.check_account_capacity("fpd:g4sim@ampere", make_pending(gpus="4"))
         assert result["has_capacity"] is False
         assert "gpus" in result["blocking_resources"]
 
     def test_no_capacity_when_mem_limit_exceeded(self, mocker):
-        mocker.patch("kill_preemptable_jobs.get_account_limits", return_value=make_limits(mem_gb=960.0))
+        mocker.patch("slurm.accounts.get_account_limits", return_value=make_limits(mem_gb=960.0))
         # 900 used + 100 requested = 1000 > 960
-        mocker.patch("kill_preemptable_jobs.get_account_usage", return_value=make_usage(mem_gb=900.0))
+        mocker.patch("slurm.accounts.get_account_usage", return_value=make_usage(mem_gb=900.0))
         result = kjp.check_account_capacity("fpd:g4sim@milano", make_pending(mem="100GB"))
         assert result["has_capacity"] is False
         assert "memory" in result["blocking_resources"]
 
     def test_has_capacity_when_no_limits_found(self, mocker):
-        mocker.patch("kill_preemptable_jobs.get_account_limits", return_value=None)
+        mocker.patch("slurm.accounts.get_account_limits", return_value=None)
         result = kjp.check_account_capacity("fpd:g4sim@milano", make_pending())
         assert result["has_capacity"] is True
         assert result["limits"] is None
 
     def test_has_capacity_when_no_running_jobs(self, mocker):
-        mocker.patch("kill_preemptable_jobs.get_account_limits", return_value=make_limits(cpus=240))
-        mocker.patch("kill_preemptable_jobs.get_account_usage", return_value=None)
+        mocker.patch("slurm.accounts.get_account_limits", return_value=make_limits(cpus=240))
+        mocker.patch("slurm.accounts.get_account_usage", return_value=None)
         result = kjp.check_account_capacity("fpd:g4sim@milano", make_pending(cpus="48"))
         assert result["has_capacity"] is True
 
     def test_multiple_blocking_resources(self, mocker):
-        mocker.patch("kill_preemptable_jobs.get_account_limits",
+        mocker.patch("slurm.accounts.get_account_limits",
                      return_value=make_limits(cpus=240, mem_gb=960.0, gpus=8))
-        mocker.patch("kill_preemptable_jobs.get_account_usage",
+        mocker.patch("slurm.accounts.get_account_usage",
                      return_value=make_usage(cpus=200, mem_gb=900.0, gpus=6))
         # 48 cpus + 200 over limit; 100GB + 900 over; 4 gpus + 6 over
         result = kjp.check_account_capacity(
@@ -133,7 +133,7 @@ class TestIsFacilityPaused:
     def test_paused_when_grp_nodes_zero(self, mocker):
         limits = make_limits()
         limits["grp_nodes"] = 0
-        mocker.patch("kill_preemptable_jobs.get_account_limits", return_value=limits)
+        mocker.patch("slurm.accounts.get_account_limits", return_value=limits)
         paused, reason = kjp.is_facility_paused("fpd:g4sim@milano")
         assert paused is True
         assert reason is not None
@@ -142,13 +142,13 @@ class TestIsFacilityPaused:
     def test_not_paused_when_grp_nodes_nonzero(self, mocker):
         limits = make_limits()
         limits["grp_nodes"] = 100
-        mocker.patch("kill_preemptable_jobs.get_account_limits", return_value=limits)
+        mocker.patch("slurm.accounts.get_account_limits", return_value=limits)
         paused, reason = kjp.is_facility_paused("fpd:g4sim@milano")
         assert paused is False
         assert reason is None
 
     def test_not_paused_when_parent_account_missing(self, mocker):
-        mocker.patch("kill_preemptable_jobs.get_account_limits", return_value=None)
+        mocker.patch("slurm.accounts.get_account_limits", return_value=None)
         paused, reason = kjp.is_facility_paused("fpd:g4sim@milano")
         assert paused is False
         assert reason is None
@@ -164,8 +164,8 @@ class TestGetNodesWithOnlyPreemptableJobs:
 
     def test_returns_node_with_only_preemptable_jobs(self, mocker):
         output = self._squeue_line("200", "preemptable", "node1")
-        mocker.patch("kill_preemptable_jobs.run_command", return_value=output)
-        mocker.patch("kill_preemptable_jobs.expand_nodelist", side_effect=lambda n: [n])
+        mocker.patch("slurm.jobs.run_command", return_value=output)
+        mocker.patch("slurm.jobs.expand_nodelist", side_effect=lambda n: [n])
         result = kjp.get_nodes_with_only_preemptable_jobs("milano")
         assert "node1" in result
         assert result["node1"][0]["job_id"] == "200"
@@ -175,13 +175,13 @@ class TestGetNodesWithOnlyPreemptableJobs:
             self._squeue_line("200", "preemptable", "node1"),
             self._squeue_line("201", "normal", "node1"),
         ])
-        mocker.patch("kill_preemptable_jobs.run_command", return_value=lines)
-        mocker.patch("kill_preemptable_jobs.expand_nodelist", side_effect=lambda n: [n])
+        mocker.patch("slurm.jobs.run_command", return_value=lines)
+        mocker.patch("slurm.jobs.expand_nodelist", side_effect=lambda n: [n])
         result = kjp.get_nodes_with_only_preemptable_jobs("milano")
         assert "node1" not in result
 
     def test_returns_empty_when_no_output(self, mocker):
-        mocker.patch("kill_preemptable_jobs.run_command", return_value="")
+        mocker.patch("slurm.jobs.run_command", return_value="")
         result = kjp.get_nodes_with_only_preemptable_jobs("milano")
         assert result == {}
 
@@ -191,8 +191,8 @@ class TestGetNodesWithOnlyPreemptableJobs:
             self._squeue_line("201", "preemptable", "node2"),
             self._squeue_line("202", "normal", "node2"),
         ])
-        mocker.patch("kill_preemptable_jobs.run_command", return_value=lines)
-        mocker.patch("kill_preemptable_jobs.expand_nodelist", side_effect=lambda n: [n])
+        mocker.patch("slurm.jobs.run_command", return_value=lines)
+        mocker.patch("slurm.jobs.expand_nodelist", side_effect=lambda n: [n])
         result = kjp.get_nodes_with_only_preemptable_jobs("milano")
         assert "node1" in result
         assert "node2" not in result
@@ -324,18 +324,18 @@ class TestExecuteAccountTerminations:
 
 class TestKillJob:
     def test_returns_true_on_success(self, mocker):
-        mocker.patch("kill_preemptable_jobs.subprocess.run")
+        mocker.patch("slurm.commands.subprocess.run")
         assert kjp.kill_job("12345") is True
 
     def test_returns_false_on_called_process_error(self, mocker):
         mocker.patch(
-            "kill_preemptable_jobs.subprocess.run",
+            "slurm.commands.subprocess.run",
             side_effect=subprocess.CalledProcessError(1, ["scancel"], stderr=b"permission denied"),
         )
         assert kjp.kill_job("12345") is False
 
     def test_calls_scancel_with_job_id(self, mocker):
-        mock_run = mocker.patch("kill_preemptable_jobs.subprocess.run")
+        mock_run = mocker.patch("slurm.commands.subprocess.run")
         kjp.kill_job("99999")
         args = mock_run.call_args[0][0]
         assert "scancel" in args
