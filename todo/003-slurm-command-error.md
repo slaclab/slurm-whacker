@@ -1,11 +1,11 @@
 # TODO #003 — SlurmCommandError + Subprocess Timeout
 
 > **Priority:** 🟠 P1 — High
-> **Status:** ⬜ Open
-> **Branch:** —
+> **Status:** ✅ Complete
+> **Branch:** main
 > **PR:** —
 > **Created:** 2026-06-14
-> **Shipped:** —
+> **Shipped:** 2026-06-14
 
 ---
 

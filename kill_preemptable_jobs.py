@@ -34,6 +34,10 @@ except ImportError:
 VERBOSITY = 0
 
 
+class SlurmCommandError(Exception):
+    """Raised when a Slurm CLI command fails or times out."""
+
+
 def verbose_log(message: str) -> None:
     """
     Log a message at DEBUG level for high-level verbose output (-v).
@@ -195,7 +199,7 @@ def setup_logger(verbosity: int = 0):
     )
 
 
-def run_command(cmd: List[str]) -> str:
+def run_command(cmd: List[str], timeout: int = 30) -> str:
     """Execute a shell command and return its output."""
     try:
         trace_log(f"Running command: {' '.join(cmd)}")
@@ -205,16 +209,15 @@ def run_command(cmd: List[str]) -> str:
             stderr=subprocess.PIPE,
             universal_newlines=True,
             check=True,
+            timeout=timeout,
         )
         return result.stdout.strip()
+    except subprocess.TimeoutExpired:
+        raise SlurmCommandError(f"{cmd[0]} timed out after {timeout}s")
     except subprocess.CalledProcessError as e:
-        logger.error(f"Error running command {' '.join(cmd)}: {e}")
-        logger.error(f"stderr: {e.stderr}")
-        return ""
+        raise SlurmCommandError(e.stderr.strip() if e.stderr else str(e))
     except FileNotFoundError:
-        logger.critical(f"Command not found: {cmd[0]}")
-        logger.critical("Make sure Slurm is installed and in your PATH.")
-        sys.exit(1)
+        raise SlurmCommandError(f"{cmd[0]} not found — is Slurm installed and in PATH?")
 
 
 def convert_memory_to_gb(mem_str: str, num_cores: int = 1) -> str:
@@ -3928,15 +3931,21 @@ def filter_pending_jobs_by_account_capacity(
             # Check if job is exclusive
             is_exclusive = "Y" if job.get("exclusive", False) else "N"
 
-            # Use condensed account/user format
+            # Use condensed scope format (account/user@partition)
+            partition = job.get('partition', '?')
             account_user = format_account_user(account=job['account'], user=job['user'])
             if not account_user:
                 account_user = f"{job['account'][:15]}../{job['user']}"
+            
+            # Add partition to create scope-like format
+            scope = f"{account_user}@{partition}"
+            if len(scope) > 28:
+                scope = scope[:25] + "..."
 
             rows.append([
                 job['job_id'],
                 job_count,
-                account_user,
+                scope,
                 status[:8],
                 blocked_by[:8],
                 is_exclusive,
@@ -3952,7 +3961,7 @@ def filter_pending_jobs_by_account_capacity(
         columns = [
             TableColumn("Job ID", 14, "left"),
             TableColumn("Cnt", 3, "right"),
-            TableColumn("Account/User", 24, "left"),
+            TableColumn("Scope", 28, "left"),
             TableColumn("Status", 8, "left"),
             TableColumn("Blocked", 8, "left"),
             TableColumn("Ex", 2, "center"),
@@ -3967,7 +3976,7 @@ def filter_pending_jobs_by_account_capacity(
         # Count total jobs including job arrays
         total_job_count = sum(parse_job_array_count(job['job_id']) for job in all_pending_jobs)
         title = f"PENDING JOBS CAPACITY CHECK ({total_job_count} total jobs, {len(all_pending_jobs)} entries)"
-        display_table(title, columns, rows, log_level="debug", separator_width=105, separator_char="-")
+        display_table(title, columns, rows, log_level="debug", separator_width=109, separator_char="-")
 
     # Report summary - count job arrays properly
     total_jobs_with_capacity = sum(
@@ -4405,7 +4414,13 @@ def run_once(dry_run: bool, verbose: int, disable_exclusive_processing: bool, di
     start_time = time.time()
     logger.info("slurm_whacker_start dry_run={} verbosity={} exclusive={} grpnodelimit={} max_terminate={}".format(
         dry_run, verbose, not disable_exclusive_processing, not disable_grpnodelimit_processing, max_jobs_to_terminate))
+    try:
+        _run_once_inner(dry_run, verbose, disable_exclusive_processing, disable_grpnodelimit_processing, max_jobs_to_terminate, start_time)
+    except SlurmCommandError as e:
+        logger.error(f"slurm_command_failed error={e} action=skipping_iteration")
 
+
+def _run_once_inner(dry_run: bool, verbose: int, disable_exclusive_processing: bool, disable_grpnodelimit_processing: bool, max_jobs_to_terminate: int, start_time: float):
     # Log nodelist expansion method
     if not HAS_HOSTLIST:
         verbose_log("Using scontrol for nodelist expansion (consider installing 'python-hostlist' for better performance)")
