@@ -306,6 +306,24 @@ Call `filter_pending_jobs_by_account_capacity({acct: [job]}, usage_batch={acct: 
 ### `test_run_once_inner_batch_called_once` (integration — in `tests/test_business_logic.py`)
 Patch `slurm.accounts.get_account_usage_batch`. Patch all Slurm I/O. Run through `filter_pending_jobs_by_account_capacity` with 2 accounts. Assert batch called once; `get_account_usage` never called.
 
+### `test_batch_account_string_format_with_cluster_suffix`
+**Purpose:** Guard against the key-mismatch risk where `squeue %a` returns a different format than the account strings in `pending_jobs_by_account`.
+
+**Setup:** Mock `run_command` to return a squeue line where the `%a` field is `"fpd:g4sim@milano"` (full `facility:repo@cluster` format — the format SDF uses). Call `get_account_usage_batch({"fpd:g4sim@milano"})`.
+
+**Assert:**
+- The result contains the key `"fpd:g4sim@milano"` (not `"fpd:g4sim"` or some truncated form).
+- `result["fpd:g4sim@milano"]` is not `None` — the job was attributed to the correct account.
+
+**Why this matters:** If `squeue %a` returned `fpd:g4sim` (without `@milano`) but the dict key is `fpd:g4sim@milano`, the batch lookup would silently return `None` for every account and fall through to per-account calls — defeating the whole optimisation and silently miscounting usage. This test locks in the assumed format.
+
+### `test_batch_result_matches_per_account_calls`
+**Purpose:** Numerical correctness — assert the batch function produces the same aggregated totals as calling `get_account_usage` individually for each account.
+
+**Setup:** Mock `run_command` to return squeue output for 2 accounts, each with 2 jobs of known CPU/memory values. Mock `get_alloc_tres_batch` to return empty. Call both `get_account_usage_batch({"acct_a", "acct_b"})` and `get_account_usage("acct_a")` / `get_account_usage("acct_b")` separately (using the same mocked output via `clear_scontrol_cache` + `clear_sacctmgr_cache` between calls if needed — or by directly calling the underlying logic with the fixture).
+
+**Assert:** For each account, `batch_result[acct]["total_cpus"]` == `per_account_result["total_cpus"]`, and same for `total_mem_gb`, `total_gpus`, `total_nodes`, `total_jobs`. This is the definitive "calculations don't change" regression guard.
+
 ---
 
 ## Pre-implementation Notes
